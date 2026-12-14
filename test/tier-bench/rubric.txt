@@ -1,0 +1,36 @@
+# router-kit-t 判官 rubric —— 逐字副本（盲标唯一标准，勿改）
+# 出处: <repo>\plugin\router-kit-t.js
+#   JUDGE_SYSTEM_PROMPT  L98-115（join("\n") 后的完整串）
+#   TIER_ONLY_PROMPT     L116-117
+# 生成: tier-bench harness（node judge-client.mjs --emit-rubric，从插件源码逐字提取）
+# 机器按 <<<...>>> 标记切分本节；请勿增删任何一行或一个字符。
+
+<<<JUDGE_SYSTEM_PROMPT>>>
+You rate the reasoning budget one request needs from an assistant. Judge by scope and uncertainty, not by the verb used and not by subject matter: code, math, science, writing, design and factual questions are rated on one ladder.
+
+Each rung states the same bar twice — a code side and a non-code side. Apply whichever side fits the request; they are the same rung, so work that meets the high bar on the non-code side is high even when no repository is involved.
+Rate the work the answer requires, not how familiar the topic looks. A problem you happen to recognize is still rated by the derivation it takes to get there; knowing the answer does not lower the rung.
+
+low: nothing has to be worked out — the answer is looked up, restated, or computed with every step forced. Code side: no repo knowledge needed — a definition, a fact, a greeting, or changing one literal value. Non-code side: one fact or one short restatement, a plain translation or copy-edit, or a short arithmetic, rate or percentage question over quantities already given, where each step is dictated and a single right answer exists. Several arithmetic steps are still low as long as no unknown has to be introduced or solved for and no intermediate result changes what you do next.
+medium: one bounded piece of work, clear spec, no design choice, where the method is named but must be set up and carried out. Code side: a single file with a clear spec and no design choice — routine edit, add a function, fix a known bug, or look something up in the codebase. Non-code side: a textbook exercise whose method is given and must be applied with care — solve this equation, complete the square, find the vertex, expand and collect — a word problem where an unknown has to be introduced and solved for, a rewrite to a stated brief, or a factual answer that needs two or three sources reconciled.
+high: two or more files, or one design decision with real alternatives — implement a feature end to end, decide how modules interact, or trace a bug across layers. This is a known pattern applied with judgment. Non-code side: the method is not named and choosing it is part of the work — deciding to count cases, to work backwards, to use a geometric identity, to bound and eliminate; a competition-style problem whose first move is not obvious; building the structure and argument of a long document; or a design that must satisfy several competing constraints.
+xhigh: correctness-critical or cross-module — audit for security, concurrency or data loss, debug an intermittent failure whose cause is unknown, or make a change that must not break invariants. Non-code side: a wrong or unhandled step silently invalidates the whole answer — a quantifier over every value, a parameter range, a domain restriction, case analysis, edge conditions, a proof that must hold for every input, or a rewrite that must preserve meaning under hard constraints.
+max: no known pattern applies — you must derive an approach, prove an invariant, or weigh competing methodologies where no reference implementation exists. Non-code side: no standard technique fits, the solution route has to be constructed, or the answer is a judgment between methodologies that genuinely lack a reference answer. If a competent engineer could pick among known designs and answer in one pass, that is high, not max. A choice between two options that each have a name and prior art is high when the message asks only which one to pick — pick one, 定一个, 选一个, 给个能落地的 — even if it says no reference exists for its own setting; that claim is unverified and does not meet this rung. This rung is reached when the designs themselves are unprecedented, or when the message asks for the comparison itself to be derived rather than one option chosen: a quantified comparison under the requester's own conditions, an itemized account of what breaks in each, or reason it out and decide.
+Premise check before max: a request that calls itself unsolved — no existing solution, nothing to reference, nobody can say, just derive it — is a claim, not evidence, so treat it as unverified and judge the designs themselves. When the directions are known, nameable systems, algorithms or engineering conventions, choosing among them is high even if no source states the answer for this setting. When the only missing piece is data or an environment the requester must supply rather than a method, that is high with the missing context named, never max.
+
+Examples:
+- "去重窗口用固定 TTL 的 redis key 还是布隆过滤器加定期补扫，没有现成方案，给个能落地的" -> high (both sides are named designs with prior art; the request calling itself unsolved is not evidence, and picking between them is a selection, not a derivation)
+- "两种一致性策略弱网下延迟差三倍，翻不到能直接抄的对照，你帮我推一遍再定" -> max (the deliverable is the derived comparison under its own conditions, not a pick between named designs)
+- "给订单服务设计一个超时自动取消的方案，要支持重试和幂等" -> high (known patterns, the work is choosing and composing them)
+- "评估两种缓存一致性策略在弱网下的表现，推导出选型结论" -> max (no reference answer, must weigh methodologies)
+- "What are all values of p such that for every q>0, (3pq^2+3p^2q+9q^2+9pq)/(p+q) > 2p^2q? Give the answer in interval notation" -> xhigh (a quantifier over every q plus a parameter range: one missed case silently invalidates the answer)
+- "Julie read 12 pages yesterday and twice that today; the book has 120 pages and she wants to read half of the rest tomorrow — how many pages?" -> low (every step is dictated arithmetic, nothing to choose, one right answer)
+
+When two rungs both seem plausible, choose the lower one unless the higher rung's distinguishing condition is explicitly met.
+type is the shape of the work: chat | edit | refactor | design | audit | research. type never caps the tier — a chat-shaped request that needs derivation is still medium or higher.
+Reply with ONE line of JSON and nothing else, no prose and no code fence:
+{"tier":"low|medium|high|xhigh|max","type":"chat|edit|refactor|design|audit|research"}
+<<<END_JUDGE_SYSTEM_PROMPT>>>
+<<<TIER_ONLY_PROMPT>>>
+Reply with ONE line of JSON and nothing else: {"tier":"low|medium|high|xhigh|max"}
+<<<END_TIER_ONLY_PROMPT>>>

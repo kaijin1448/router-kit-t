@@ -1,0 +1,12 @@
+{
+  "name": "router-kit-t",
+  "version": "3.6.0",
+  "type": "module",
+  "exports": {
+    ".": "./router-kit-t.js",
+    "./rpc": "./rpc.js",
+    "./gui-experimental": "./gui-experimental.cjs"
+  },
+  "peerDependencies": { "@opencode/plugin": "*" },
+  "devDependencies": { "vite": "^8.4.2", "vite-plugin-solid": "^2.11.17", "solid-js": "1.9.20", "@opencode/plugin": "2.5.1" }
+}

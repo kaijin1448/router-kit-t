@@ -1,0 +1,20 @@
+node_modules/
+plugin/node_modules/
+dist/
+build/
+target/
+*.bak*
+*.tmp
+*.log
+*.state.json
+.full-run-state.json
+plugin/gui-experimental.cjs.bak*
+data/
+.router/
+**/__pycache__/
+*.pyc
+
+# PowerShell 模块分析缓存（本机生成，非仓库内容）
+Microsoft/
+
+# 注意：plugin/gui-experimental.cjs 是发布产物，必须提交，不要忽略

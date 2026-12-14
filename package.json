@@ -1,0 +1,36 @@
+{
+  "name": "router-kit-t",
+  "version": "3.6.0",
+  "description": "OpenCode Router/Worker orchestration plugin with a settings page",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "bin": { "router-kit-t": "./bin/install.mjs" },
+  "exports": {
+    ".": "./plugin/router-kit-t.js",
+    "./rpc": "./plugin/rpc.js",
+    "./gui-experimental": "./plugin/gui-experimental.cjs"
+  },
+  "files": [
+    "bin/",
+    "plugin/router-kit-t.js",
+    "plugin/rpc.js",
+    "plugin/config-storage.js",
+    "plugin/diagnostics.js",
+    "plugin/session-status.js",
+    "plugin/gui-experimental.cjs",
+    "agents/",
+    "commands/",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "engines": { "node": ">=20" },
+  "peerDependencies": { "@opencode/plugin": "*" },
+  "scripts": {
+    "test": "node --test test/*.test.mjs test/tier-bench/*.test.mjs",
+    "install:oc": "node ./bin/install.mjs",
+    "uninstall:oc": "node ./bin/uninstall.mjs",
+    "verify:oc": "node ./bin/verify.mjs",
+    "build:gui": "cd plugin && npx vite build"
+  }
+}
