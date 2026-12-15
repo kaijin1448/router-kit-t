@@ -435,7 +435,7 @@ export default Plugin.define({
                     title={`${label} · ${id}`}
                     description={
                       <>
-                        {hint} · {map().bindings[id] || "待确认绑定"}
+                        {hint}
                         <br />
                         配置链：
                         {map().chains[id]?.length
@@ -448,6 +448,9 @@ export default Plugin.define({
                           : map().modes[id] === "custom"
                             ? " · 自定义回退链"
                             : ""}
+                        <br />
+                        运行时：{map().roleStates?.[id]?.state === "pending" ? "运行时确认中" : map().bindings[id] || "待确认绑定"}
+                        {map().roleStates?.[id]?.reason ? ` · ${map().roleStates[id].reason}` : ""}
                         <br />
                         {status(id)} {status(`${id}-tail`)} {status(`${id}-variant`)}
                         <Show when={id !== "router" && map().workerVariants?.[id]}>

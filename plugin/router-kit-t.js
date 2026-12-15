@@ -1277,6 +1277,7 @@ function declaredNames(raw) {
 function tableFromOpencodeConfig(parsed) {
   const models = new Map()
   const providers = new Map()
+  const declarations = new Set()
   for (const rootKey of ["provider", "providers"]) {
     const root = parsed?.[rootKey]
     if (root === null || typeof root !== "object") continue
@@ -1299,6 +1300,7 @@ function tableFromOpencodeConfig(parsed) {
         const modelID = String(model.modelID ?? model.id ?? rawModelID ?? "").trim()
         if (!modelID) continue
         const key = `${providerID}/${modelID}`
+        declarations.add(key)
         if (models.has(key)) continue
         const direct = declaredNames(model.variants)
         const names = direct.length > 0 ? direct : declaredNames(model.options?.variants)
@@ -1306,7 +1308,7 @@ function tableFromOpencodeConfig(parsed) {
       }
     }
   }
-  return { models, providers }
+  return { models, providers, declarations }
 }
 
 function tableFromOverride(parsed) {
@@ -1356,6 +1358,10 @@ const buildOverrideTable = (text) => tableFromOverride(parseJsonc(text))
 function opencodeConfigPaths() {
   const dir = opencodeDir()
   return [join(dir, "opencode.jsonc"), join(dir, "opencode.json")]
+}
+
+function declaredModelRef(ref) {
+  return opencodeConfigPaths().some(path => readStamped(path, buildConfigTable)?.declarations.has(ref))
 }
 
 function variantsFromOpencodeConfig(providerID, modelID) {
@@ -1563,23 +1569,27 @@ function roleBinding(name) {
   const bound = agentBoundRefs.get(name)
   const reasons = woundedRoles.get(name)?.join('；')
   if (bound) return `插件绑定：${bound}${isDeadRef(bound) ? '（最近请求失败）' : ''}`
-  if (reasons) return `未绑定：${reasons.replaceAll('not listed by the runtime','不在清单').replaceAll('marked dead by a recent failure','最近请求失败').replaceAll('not <provider>/<model>','格式错误')}`
+  if (reasons) return `未绑定：${reasons.replaceAll('not listed by the runtime; not declared','配置未声明').replaceAll('marked dead by a recent failure','最近请求失败').replaceAll('not <provider>/<model>','格式错误')}`
   return agentRungs(loadAgentRoles()[name])[0] === 'inherit' ? '跟随会话或 Agent 设置' : '未绑定（跟随会话模型）'
 }
 
 function __readModelMap() {
-  const chains = {}, bindings = {}, bindingRefs = {}, modes = {}
+  const chains = {}, bindings = {}, bindingRefs = {}, modes = {}, roleStates = {}
   for (const [name] of INSPECT_ROLE_ROWS) {
     const chain = loadAgentRoles()[name] ?? []
     chains[name] = (Array.isArray(chain) ? chain : [chain]).filter(v=>typeof v === 'string')
     bindings[name] = roleBinding(name)
     const ref = agentBoundRefs.get(name)
     if (ref) bindingRefs[name] = parseModelRef(ref)
+    const pending = pendingRoles.get(name)
+    roleStates[name] = (pending ? { state: pending.state, reason: pending.reason } : null) ?? (ref
+      ? { state: 'bound', reason: isDeadRef(ref) ? '最近请求失败' : roleOutcomes.get(name)?.reason ?? '' }
+      : roleOutcomes.get(name) ?? { state: 'inherit', reason: '跟随会话或 Agent 设置' })
     const raw = roleConfig.roles?.[name]
     modes[name] = Array.isArray(raw) && raw.length > 1 ? (agentRungs(raw)[1] === 'inherit' ? 'off' : 'custom') : 'common'
   }
   const workerVariants = Object.fromEntries(Object.entries(roleConfig.workerVariants ?? {}).filter(([name, value]) => FIXED_VARIANT_WORKERS.has(name) && typeof value === 'string' && value.trim()).map(([name, value]) => [name, value.trim()]))
-  return { path: agentModelsPath(), roles: __normalizeRoles(roleConfig.roles), commonFallback: roleConfig.commonFallback ?? '', chains, bindings, bindingRefs, modes, workerVariants }
+  return { path: agentModelsPath(), roles: __normalizeRoles(roleConfig.roles), commonFallback: roleConfig.commonFallback ?? '', chains, bindings, bindingRefs, modes, workerVariants, roleStates }
 }
 
 async function __writeModelMap(ctx, next, commonFallback, variants) {
@@ -1662,6 +1672,9 @@ const agentBoundRefs = new Map() // agentID -> ref this plugin actually wrote
  * because a refused chain is exactly what a recovered gateway turns back into a binding.
  */
 const woundedRoles = new Map()
+const pendingRoles = new Map()
+const roleOutcomes = new Map()
+const pendingRetries = new Map()
 let lastHealAt = 0 // when the last self-heal bind was started, for the throttle
 let healInflight = false // one self-heal at a time; the prompt hook is not allowed to stack them
 
@@ -1835,12 +1848,13 @@ async function resolveAgentTargets(roles, available) {
         continue
       }
       const ref = `${parsed.providerID}/${parsed.id}`
-      if (!available.has(ref)) {
-        steps.push({ kind: "refused", ref, why: "not listed by the runtime" })
-        continue
-      }
       if (isDeadRef(ref)) {
         steps.push({ kind: "refused", ref, why: "marked dead by a recent failure" })
+        continue
+      }
+      if (!available.has(ref)) {
+        const pending = declaredModelRef(ref)
+        steps.push({ kind: pending ? "pending" : "refused", ref, why: pending ? "declared, runtime not yet listed" : "not listed by the runtime; not declared" })
         continue
       }
       if (toProbe) toProbe.add(ref)
@@ -1855,11 +1869,16 @@ async function resolveAgentTargets(roles, available) {
 
   const targets = new Map()
   const unbound = new Map()
+  const pending = new Map()
   for (const { role, steps } of plans) {
     const refused = []
     let picked = null
     for (const step of steps) {
       if (step.kind === "inherit") break
+      if (step.kind === "pending") {
+        pending.set(role, step)
+        break
+      }
       if (step.kind === "refused") {
         refused.push(`${step.ref}: ${step.why}`)
         continue
@@ -1868,9 +1887,9 @@ async function resolveAgentTargets(roles, available) {
       break
     }
     if (picked) targets.set(role, picked)
-    else unbound.set(role, refused)
+    else if (!pending.has(role)) unbound.set(role, refused)
   }
-  return { targets, unbound }
+  return { targets, unbound, pending }
 }
 
 /**
@@ -1885,12 +1904,16 @@ async function resolveAgentTargets(roles, available) {
  */
 async function availableModelRefs(ctx) {
   const refs = new Set()
+  let modelCount = 0, providerCount = 0
+  const providerNames = new Set()
   try {
     const listed = await settleWithin(ctx?.model?.list?.(), 4000)
     const models = Array.isArray(listed) ? listed : (listed?.data ?? [])
+    modelCount = models.length
     for (const model of models) {
       if (model?.enabled === false) continue
       const providerID = String(model?.providerID ?? "")
+      if (providerID) providerNames.add(providerID)
       const modelID = String(model?.id ?? model?.modelID ?? "")
       if (providerID && modelID) refs.add(`${providerID}/${modelID}`)
     }
@@ -1900,10 +1923,12 @@ async function availableModelRefs(ctx) {
   try {
     const providers = await settleWithin(ctx?.provider?.list?.(), 4000)
     const records = Array.isArray(providers) ? providers : (providers?.data ?? [])
+    providerCount = records.length
     for (const record of records) {
       // 2.4.1 顶层 record.id；兼容 record.provider.id / record.info.id（同 ensureCatalog）。
       const providerID = String(record?.id ?? record?.provider?.id ?? record?.info?.id ?? "")
       if (!providerID) continue
+      providerNames.add(providerID)
       const catalog = record?.models
       const entries = catalog instanceof Map ? [...catalog.entries()] : Object.entries(catalog ?? {})
       for (const [key, model] of entries) {
@@ -1915,19 +1940,58 @@ async function availableModelRefs(ctx) {
   } catch (error) {
     log(`agent models: provider list unavailable (${message(error)}) -- continuing with the other sources`)
   }
-  // jsonc 声明只能当兜底：provider 写在配置里不代表 server 运行时加载了它。
-  // 拿它参与"可用"判定会把 logic/* 这类运行时不可用的模型绑到 worker 上，
-  // 首次派活就 ModelUnavailable。只有在运行时一个都没列出来时才退回 jsonc。
-  if (refs.size === 0) {
-    for (const path of opencodeConfigPaths()) {
-      const table = readStamped(path, buildConfigTable)
-      if (!table) continue
-      for (const key of table.models.keys()) refs.add(key)
-    }
-    if (refs.size > 0) log(`agent models: runtime catalog empty -- falling back to opencode.jsonc (${refs.size} refs)`)
-  }
-  log(`agent models: available refs=${refs.size}`)
+  log(`agent models: model.list=${modelCount} provider.list=${providerCount} providers=${JSON.stringify([...providerNames])} available refs=${refs.size}`)
   return refs
+}
+
+function cancelPendingRetry(ctx) {
+  const retry = pendingRetries.get(ctx)
+  if (!retry) return
+  clearTimeout(retry.timer)
+  clearTimeout(retry.deadline)
+  pendingRetries.delete(ctx)
+}
+
+function schedulePendingRetry(ctx, pending, available) {
+  if (!pending.size) { cancelPendingRetry(ctx); return }
+  const signature = JSON.stringify([...pending].map(([role, step]) => [role, step.ref]))
+  let retry = pendingRetries.get(ctx)
+  if (retry && retry.signature !== signature) { cancelPendingRetry(ctx); retry = null }
+  if (process.env.ROUTER_KIT_T_PENDING_RETRY?.trim() === '0') return
+  if (!retry) {
+    retry = { signature, attempts: 0, exhausted: false, timer: null, deadline: null }
+    pendingRetries.set(ctx, retry)
+    retry.deadline = setTimeout(() => {
+      retry.exhausted = true
+      clearTimeout(retry.timer)
+      for (const [role, step] of pending) {
+        if (pendingRoles.get(role)?.ref !== step.ref) continue
+        log(`agent models: role=${role} pending(declared, runtime not yet listed; retry deadline)`)
+      }
+    }, 10000)
+    retry.deadline.unref?.()
+  }
+  if (retry.exhausted) {
+    return
+  }
+  if (retry.timer) return
+  if (retry.attempts >= 3) {
+    retry.exhausted = true
+    clearTimeout(retry.deadline)
+    for (const [role] of pending) {
+      log(`agent models: role=${role} pending(declared, runtime not yet listed; retries exhausted)`)
+    }
+    return
+  }
+  const configured = Number(process.env.ROUTER_KIT_T_PENDING_RETRY_MS)
+  const delay = Number.isFinite(configured) && configured > 0 ? Math.min(configured, 2000) : 1500
+  retry.timer = setTimeout(() => {
+    retry.timer = null
+    retry.attempts += 1
+    log(`agent models: pending retry attempt=${retry.attempts}`)
+    void bindAgentModels(ctx, 'pending retry', retry)
+  }, delay)
+  retry.timer.unref?.()
 }
 
 /** Registry entries come in a few shapes; the id we can `update()` with is whichever one matches. */
@@ -1997,7 +2061,7 @@ function clearDraftModel(draft) {
  * Read the role map and push it into the agent registry. Return targets missing from the
  * registry so startup can retry after the host loads the agent definitions.
  */
-export async function bindAgentModels(ctx, reason = "manual") {
+export async function bindAgentModels(ctx, reason = "manual", retryToken = null) {
   try {
     if (String(process.env.ROUTER_KIT_T_AGENT_MODELS ?? "").trim() === "0") {
       log(`agent models: disabled (ROUTER_KIT_T_AGENT_MODELS=0) -- ${reason} attempt skipped, role map not read`)
@@ -2023,26 +2087,32 @@ export async function bindAgentModels(ctx, reason = "manual") {
       return
     }
     const available = await availableModelRefs(ctx)
-    if (roles !== runtimeRoleMap) return // 清单读取期间已有更新，旧绑定不得覆盖新配置
-    if (available.size === 0) {
-      warnOnce(
-        "agent-models-catalog",
-        `agent models: no model inventory is available (neither ctx.model.list/ctx.provider.list nor the OpenCode config names one) -- refusing to bind ${roleCount} role(s) blind, every agent keeps its own model`,
-      )
-      return
-    }
-
+    if (roles !== runtimeRoleMap || (retryToken && (pendingRetries.get(ctx) !== retryToken || retryToken.exhausted))) return // 旧绑定不得覆盖新配置或超时后的状态
     // Three gates per rung: parses, is listed, and is not dead. The
     // first rung that clears all of them wins; a role with none left follows the session model.
-    const { targets, unbound } = await resolveAgentTargets(kitRoles, available)
-    if (roles !== runtimeRoleMap) return
+    const { targets, unbound, pending } = await resolveAgentTargets(kitRoles, available)
+    if (roles !== runtimeRoleMap || (retryToken && (pendingRetries.get(ctx) !== retryToken || retryToken.exhausted))) return
+    for (const role of Object.keys(kitRoles)) {
+      if (!pending.has(role)) pendingRoles.delete(role)
+    }
+    for (const [role, step] of pending) {
+      woundedRoles.delete(role)
+      pendingRoles.set(role, { state: 'pending', reason: '配置声明但 runtime 未确认', ref: step.ref })
+      log(`agent models: role=${role} pending(declared, runtime not yet listed) ref=${step.ref}`)
+    }
+    schedulePendingRetry(ctx, pending, available)
     for (const [role, refused] of unbound) {
       if (refused.length === 0) {
         woundedRoles.delete(role)
+        roleOutcomes.set(role, { state: 'inherit', reason: '跟随会话或 Agent 设置' })
         log(`agent models: role=${role} follows the session model (inherit)`)
         continue
       }
       woundedRoles.set(role, refused)
+      const text = refused.join('; ')
+      const category = text.includes('marked dead') ? '最近请求失败' : text.includes('not <provider>/<model>') ? '格式错误' : '配置未声明'
+      roleOutcomes.set(role, { state: 'refused', reason: category })
+      log(`agent models: role=${role} refused(${category}) ${text}`)
       warnOnce(
         `agent-models-chain:${role}:${refused.join("|")}`,
         `agent models: role=${role} has no usable rung -- it follows the session model (${refused.join("; ")})`,
@@ -2050,7 +2120,7 @@ export async function bindAgentModels(ctx, reason = "manual") {
     }
     // A role the chain resolved for is no longer wounded, even if the registry write below does
     // not land: the wound is "no usable rung", not "the registry did not have the agent yet".
-    for (const role of targets.keys()) woundedRoles.delete(role)
+    for (const role of targets.keys()) { woundedRoles.delete(role); roleOutcomes.delete(role) }
     if (targets.size === 0) {
       log(`agent models: no requested model is available (${reason}) -- nothing bound`)
     }
@@ -6205,14 +6275,14 @@ let sessionCtx = null
 let staleNotifier = null
 
 /** 默认的注入通道与 notifyRestart 同一个：`ctx.session.synthetic`，失败一律吞掉。 */
-async function sendStaleNotice(sessionID, text, owner = sessionCtx) {
+async function sendStaleNotice(sessionID, text, owner = sessionCtx, { resume = false } = {}) {
   statusByContext.get(owner)?.notice(sessionID, text)
   const send = typeof staleNotifier === "function" ? staleNotifier : null
   if (send) {
     await send(sessionID, text)
     return
   }
-  await owner?.session?.synthetic?.({ sessionID, text })
+  await owner?.session?.synthetic?.({ sessionID, text, ...(resume ? { resume: true } : {}) })
 }
 
 /**
@@ -6402,7 +6472,7 @@ function pruneInflight(mono = monoNow()) {
     }
     if (!(age >= deadMs)) continue
     inflight.delete(key)
-    statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：记录已回收，未确认停止。请核对已有产出。`)
+    if (record.notifiedComplete !== true) statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：记录已回收，未确认停止。请核对已有产出。`)
     dropped += 1
   }
   return dropped
@@ -6471,7 +6541,7 @@ function trackInflight(event, locate, ctx) {
       agent: String(event?.input?.agent ?? event?.args?.agent ?? ""),
       slice, at: now, startedAt: now, atMono: mono, startedMono: mono,
       id: callId, callId, budgetMin: budget.ok ? budget.minutes : null,
-      progressPath: progressPathOf(prompt), notifiedStale: false, notifiedIdle: false, pending: false,
+      progressPath: progressPathOf(prompt), notifiedStale: false, notifiedIdle: false, notifiedComplete: false, completeState: null, finalOutcome: null, pending: false,
       rowPaths: located.paths, sliceId: located.id, progressFile: null, lastReport: null, released: false, releasedMono: null,
     }
     if (existing) Object.assign(existing, refreshed)
@@ -6498,6 +6568,10 @@ function trackInflight(event, locate, ctx) {
     // 进度文件路径（门 E 要求声明；这里能取到就记下来，60 秒巡检靠它判"这片是不是卡住了"）。
     progressPath: progressPathOf(prompt),
     notifiedStale: false,
+    notifiedIdle: false,
+    notifiedComplete: false,
+    completeState: null,
+    finalOutcome: null,
     pending: true,
     // 本片的可改文件与片号：撞文件门 A2 用（pending 也算"在飞"）。
     rowPaths: located.paths,
@@ -6565,6 +6639,10 @@ function completeInflight(event) {
   if (existing) {
     // 保留实名记录，重置通知标记；重复占位已删除。
     existing.notifiedIdle = false
+    existing.notifiedComplete = false
+    if (completeNoticeEnabled()) existing.notifiedStale = false
+    existing.completeState = null
+    existing.finalOutcome = null
     existing.pending = false
     log(`inflight complete: child=${childSessionID} already tracked -- keeping the existing record`)
     return existing
@@ -6745,6 +6823,63 @@ function idleNotifyEnabled() {
   return String(process.env.ROUTER_KIT_T_IDLE_NOTIFY ?? "").trim() !== "0"
 }
 
+function completeNoticeEnabled() {
+  return String(process.env.ROUTER_KIT_T_COMPLETE_NOTICE ?? "").trim() !== "0" && idleNotifyEnabled()
+}
+
+function completeNoticeText(record, state, outcome, mono = monoNow()) {
+  const raw = String(process.env.ROUTER_KIT_T_COMPLETE_SUMMARY_CHARS ?? "240").trim()
+  const parsed = Number(raw)
+  const max = raw && Number.isInteger(parsed) && parsed > 0 ? parsed : 240
+  const content = String(outcome?.content ?? "").replace(/\s+/g, " ").trim()
+  const summary = state === "empty-reply" ? "（无 assistant 输出、无工具调用）" :
+    content.length > max ? `${content.slice(0, max)}…（截断）` : content || "（未取得 assistant 输出）"
+  const budget = record?.budgetMin == null || record.budgetMin === "" ? "未声明" : String(record.budgetMin)
+  const path = record?.progressPath || record?.progressFile || `.router/sessions/${record?.parentSessionID || "(空)"}/progress/${record?.sliceId || record?.childSessionID || "(空)"}.prog.jsonl`
+  return `[router-kit-t] ${state === "empty-reply" ? "片空回执" : "片完成"}｜slice=${record?.slice || record?.agent || "(空)"}｜agent=${record?.agent || "(空)"}｜状态=${state}｜用时=${(inflightBudgetAgeMs(record, mono) / 60000).toFixed(1)}分钟（预算=${budget}）\n` +
+    `摘要：${summary}\n` +
+    (state === "empty-reply" ? `${EMPTY_REPLY_WARNING}\n` : "") +
+    `进度/回执：${path}；子会话：${record?.childSessionID || "(空)"}\n` +
+    (record?.notifiedStale ? "此前已提示超时，现确认结束。\n" : "") +
+    "请核对产出后决定下一步；本片已结束，勿重复派发。"
+}
+
+function notifyCompleteToParent(sessionID, payload, mono = monoNow()) {
+  if (!completeNoticeEnabled()) return null
+  const child = String(sessionID ?? "").trim()
+  const record = inflight.get(child)
+  if (!record || record.pending === true || record.released === true || record.notifiedComplete === true || backgroundMentions(payload?.background, child)) return null
+  record.notifiedComplete = true
+  record.completeState = record.lastReport === "empty-reply" ? "empty-reply" : "completed"
+  record.finalOutcome = idleAssistantShape(payload)
+  const parent = String(record.parentSessionID ?? "").trim()
+  if (!parent) return null
+  try {
+    log(`inflight complete notify: child=${child} parent=${parent} slice=${record.slice} state=${record.completeState}`)
+    const pending = Promise.resolve().then(async () => {
+      let outcome = record.finalOutcome
+      // The actual 2.x idle event carries no messages. Read the documented session
+      // context for a summary, but never delay notification indefinitely.
+      if (!outcome && !payload?.contextAttempted && typeof record.owner?.session?.context === "function") {
+        try {
+          const result = await settleWithin(record.owner.session.context({ sessionID: child }), 1000)
+          const messages = Array.isArray(result) ? result : result?.data
+          const assistant = Array.isArray(messages) ? [...messages].reverse().find((item) => item?.type === "assistant") : null
+          if (assistant && Array.isArray(assistant.content)) {
+            outcome = { content: assistant.content.filter((part) => part?.type === "text").map((part) => part.text ?? "").join("") }
+          }
+        } catch (error) { log(`inflight complete context failed (${message(error)}) -- summary unavailable`) }
+      }
+      const text = completeNoticeText(record, record.completeState, outcome, mono)
+      await sendStaleNotice(parent, text, record.owner, { resume: true })
+    })
+      .catch((error) => log(`inflight complete notify failed (${message(error)}) -- dropped`))
+      .finally(() => idleNotifyPending.delete(pending))
+    idleNotifyPending.add(pending)
+  } catch (error) { log(`inflight complete notify: ${message(error)} -- skipped`) }
+  return record
+}
+
 /** The one line the parent gets when a child goes idle: elapsed in minutes, one decimal. */
 function idleNotifyText(record, mono = monoNow()) {
   const label = String(record?.slice || record?.agent || "(空)")
@@ -6808,16 +6943,16 @@ function emptyRunThreshold() {
 function idleAssistantShape(payload) {
   const messages = Array.isArray(payload?.messages) ? payload.messages : null
   if (!messages) return null
-  const assistant = [...messages].reverse().find((item) => String(item?.info?.role ?? item?.role ?? "").toLowerCase() === "assistant")
+  const assistant = [...messages].reverse().find((item) => String(item?.info?.role ?? item?.role ?? item?.type ?? "").toLowerCase() === "assistant")
   if (!assistant) return null
   const info = assistant.info && typeof assistant.info === "object" ? assistant.info : assistant
   const tokens = info.tokens_out ?? info.tokensOut ?? info.tokens?.output
-  if (tokens == null || tokens === "") return null
-  const tokensOut = Number(tokens)
+  if ((tokens == null || tokens === "") && !payload?.contextMessages) return null
+  const tokensOut = tokens == null || tokens === "" ? 0 : Number(tokens)
   const parts = Array.isArray(assistant.parts) ? assistant.parts : Array.isArray(assistant.content) ? assistant.content : null
   const directContent = typeof assistant.content === "string" ? assistant.content :
     typeof info.content === "string" ? info.content : null
-  const partsContent = parts ? parts.map((part) => typeof part === "string" ? part : typeof part?.text === "string" ? part.text : "").join("") : null
+  const partsContent = parts ? parts.map((part) => typeof part === "string" ? part : (!payload?.contextMessages || part?.type === "text") && typeof part?.text === "string" ? part.text : "").join("") : null
   const content = directContent === null && partsContent === null ? null : `${directContent ?? ""}${partsContent ?? ""}`
   if (!Number.isFinite(tokensOut) || content === null) return null
   const hasToolCall = messages.some((item) => [...(Array.isArray(item?.parts) ? item.parts : []), ...(Array.isArray(item?.content) ? item.content : [])].some((part) => {
@@ -6826,6 +6961,8 @@ function idleAssistantShape(payload) {
   }))
   return { tokensOut, content, hasToolCall }
 }
+
+const EMPTY_REPLY_WARNING = "该片空回复（empty-reply）：无 assistant 输出也无工具调用，疑似模型或宿主不可用，请检查该 worker 的模型链"
 
 function warnEmptyChildRun(ctx, sessionID, payload) {
   const threshold = emptyRunThreshold()
@@ -6867,7 +7004,8 @@ function warnEmptyChildRun(ctx, sessionID, payload) {
     log(`empty-run check: child=${sessionID} has no parent session -- skipped`)
     return true
   }
-  const warning = "该片空回复（empty-reply）：无 assistant 输出也无工具调用，疑似模型或宿主不可用，请检查该 worker 的模型链"
+  const warning = EMPTY_REPLY_WARNING
+  if (completeNoticeEnabled() && record && (record.released === true || record.notifiedComplete === true || alreadyReported || (record.pending !== true && !backgroundMentions(payload?.background, sessionID)))) return true
   if (warnOnce(`empty-run:${sessionID}:${record?.id ?? ""}`, warning)) {
     void sendStaleNotice(parentID, warning, ctx).catch((error) => log(`empty-run warning delivery failed (${message(error)})`))
   }
@@ -6887,6 +7025,7 @@ export function sliceProgressSummary(base, sessionID, sliceId) {
 
 /** Warn when the latest plugin-owned activity row is older than ROUTER_KIT_T_STALE_MS. */
 function warnStalledProgress(record, now = Date.now()) {
+  if (record?.notifiedComplete === true) return
   const parentID = String(record?.parentSessionID ?? "")
   const base = dirField(sessionDirCache.get(parentID))
   const sliceId = String(record?.sliceId ?? "")
@@ -6928,7 +7067,7 @@ function sweepInflight(now = Date.now()) {
   const limit = staleMs()
   const notifyOn = String(process.env.ROUTER_KIT_T_STALE_NOTIFY ?? "").trim() !== "0"
   for (const [key, record] of inflight) {
-    if (record?.released === true) continue
+    if (record?.released === true || record?.notifiedComplete === true) continue
     // 提醒注入永远是发给**父会话**（router）：子会话自己不会去读进度文件续派。
     const sessionID = String(record?.parentSessionID ?? key)
     const age = inflightAgeMs(record, mono)
@@ -8206,6 +8345,9 @@ export function __resetForTest() {
   repairCounts.clear()
   repairRunning.clear()
   woundedRoles.clear()
+  pendingRoles.clear()
+  roleOutcomes.clear()
+  for (const ctx of pendingRetries.keys()) cancelPendingRetry(ctx)
   lastHealAt = 0
   healInflight = false
   inflight.clear()
@@ -8359,8 +8501,8 @@ export function __setStaleNotifierForTest(fn) {
 }
 
 /** Test-only: 等所有已发出的 idle 结束通知落地（不看计时器，避免 flaky）。 */
-export function __settleIdleNotifyForTest() {
-  return Promise.allSettled([...idleNotifyPending])
+export async function __settleIdleNotifyForTest() {
+  while (idleNotifyPending.size) await Promise.allSettled([...idleNotifyPending])
 }
 
 /** Test-only: 通知正文（slice 为空时回落 agent），用来钉文案与"用时 1 位小数"的格式。 */
@@ -8993,18 +9135,35 @@ async function registerIdleRelease(ctx) {
     return
   }
   try {
-    await ctx.session.hook("experimental.idle", (payload) => {
+    const contextPending = new Set()
+    const handleIdle = (payload) => {
       try {
         const sessionID = String(payload?.sessionID ?? payload?.sessionId ?? "").trim()
         if (!sessionID) {
           log("inflight release: idle payload without sessionID -- skipped")
           return
         }
+        const current = inflight.get(sessionID)
+        if (completeNoticeEnabled() && !payload?.contextAttempted && !Array.isArray(payload?.messages) && current && current.pending !== true && current.released !== true && current.notifiedComplete !== true && typeof current.owner?.session?.context === "function") {
+          if (contextPending.has(sessionID)) return
+          contextPending.add(sessionID)
+          const pending = Promise.resolve().then(async () => {
+            const result = await settleWithin(current.owner.session.context({ sessionID }), 1000)
+            const messages = Array.isArray(result) ? result : result?.data
+            handleIdle({ ...payload, ...(Array.isArray(messages) ? { messages, contextMessages: true } : {}), contextAttempted: true })
+          }).catch((error) => {
+            log(`inflight complete context failed (${message(error)}) -- summary unavailable`)
+            handleIdle({ ...payload, contextAttempted: true })
+          }).finally(() => { contextPending.delete(sessionID); idleNotifyPending.delete(pending) })
+          idleNotifyPending.add(pending)
+          return
+        }
         const emptyReply = warnEmptyChildRun(ctx, sessionID, payload)
         // 先通知再释放：释放会把记录删掉，之后就没法知道该给哪个父会话发什么了。
         // 通知自带 try/catch，它的任何问题都不许影响下面的释放。
         if (!emptyReply) markTodoDoneForIdle(ctx, sessionID, payload)
-        notifyIdleToParent(sessionID, payload?.background)
+        if (completeNoticeEnabled()) notifyCompleteToParent(sessionID, payload)
+        else notifyIdleToParent(sessionID, payload?.background)
         if (!idleReleaseEnabled()) return
         const record = releaseInflightByChild(sessionID, payload?.background)
         if (!record) return
@@ -9013,7 +9172,8 @@ async function registerIdleRelease(ctx) {
       } catch (error) {
         log(`inflight release failed (${message(error)}) -- the 60 s sweep still covers it`)
       }
-    })
+    }
+    await ctx.session.hook("experimental.idle", handleIdle)
     log("hook registered: experimental.idle (inflight release + parent notice)")
   } catch (error) {
     log(`inflight release: experimental.idle unsupported (${message(error)}) -- falling back to the 60 s sweep + dead line`)

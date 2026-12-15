@@ -380,6 +380,7 @@ async function boot(options = {}) {
     tools,
     say: (sessionID, text, extra = {}) =>
       hooks.get("prompt")({ sessionID, prompt: { text }, ...extra }),
+    retry: (event) => hooks.get("retry")(event),
     resolve: (event) => hooks.get("experimental.model.resolve")(event),
     context: (event) => hooks.get("context")(event),
     toolBefore: (event) => {
@@ -1605,10 +1606,7 @@ test("agent 模型⑧：transform 抛错 -> 不崩、记 warning、prompt/resolv
   assert.equal(ev.model.variant, "low", "routing survived the failed binding")
 })
 
-test("agent 模型⑨：运行时目录为空，但 opencode 配置里声明了该模型 -> 仍然绑上", async () => {
-  // The real 2.x shape: ctx.model.list()/provider.list() return nothing while the config on disk
-  // is the inventory the runtime loads. Without this source the feature would be dead on a live
-  // install, which is exactly the failure mode the variant code already documents.
+test("agent 模型⑨：空运行时目录不能凭配置声明绑定", async () => {
   const dir = fixtureDir()
   writeFileSync(join(dir, "opencode.jsonc"), JSON.stringify(CONFIG_OK))
   useOpencodeDir(dir)
@@ -1617,11 +1615,7 @@ test("agent 模型⑨：运行时目录为空，但 opencode 配置里声明了�
   const registry = fakeRegistry(["router"])
   await boot({ agent: registry, models: [] }) // empty runtime catalog on purpose
 
-  assert.deepEqual(
-    registry.docs.get("router").model,
-    { providerID: "example", id: "deepseek-v4-pro" },
-    "a model the config names is a model the runtime can resolve",
-  )
+  assert.equal(registry.docs.get("router").model, undefined, "config alone is not runtime availability")
   process.env.ROUTER_KIT_OPENCODE_DIR = join(scratch, "no-opencode-config")
 })
 
@@ -4397,9 +4391,10 @@ test("idle 通知①：子会话 idle 命中记录 -> 向父会话注入一次�
       assert.equal(notices.length, 1, "idle 结束注入一条")
       assert.equal(notices[0].sessionID, "sess-notify", "注入对象是父会话，不是子会话")
       // 片名取编排表里定位到的那一行「片」列（rt-deep = TODO_OK 第 1 行），不再是 prompt 首行「片call_n1」。
-      assert.match(notices[0].text, /第 改门路径判定 片已结束（用时 6\.5 分钟，预算 未声明 分钟）/)
-      assert.match(notices[0].text, /回执可能丢失/, "给出回执可能丢的判断依据")
-      assert.match(notices[0].text, /查 \.router 与 worker 产出/, "给出下一步动作")
+      assert.match(notices[0].text, /片完成｜slice=改门路径判定｜agent=rt-deep｜状态=completed｜用时=6\.5分钟（预算=未声明）/)
+      assert.match(notices[0].text, /摘要：/, "包含摘要")
+      assert.match(notices[0].text, /进度\/回执：.*子会话：ses-notify-child/, "提供路径和子会话")
+      assert.match(notices[0].text, /请核对产出后决定下一步/, "给出下一步动作")
       assert.equal(__inflightCountForTest("sess-notify"), 0, "释放语义不变")
       // slice 为空时回落 agent（正文里出现的是 worker 名）。
       const { __idleNotifyTextForTest } = await import("../plugin/router-kit-t.js")
@@ -4412,6 +4407,141 @@ test("idle 通知①：子会话 idle 命中记录 -> 向父会话注入一次�
   } finally {
     __setStaleNotifierForTest(null)
     delete process.env.ROUTER_KIT_T_PLAN_GATE
+    __resetForTest()
+  }
+})
+
+test("完成通知：摘要截断、resume、空回执合并及关闭开关", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const names = ["ROUTER_KIT_T_PLAN_GATE", "ROUTER_KIT_T_COMPLETE_SUMMARY_CHARS", "ROUTER_KIT_T_COMPLETE_NOTICE", "ROUTER_KIT_T_IDLE_NOTIFY"]
+  const previous = Object.fromEntries(names.map((name) => [name, process.env[name]]))
+  process.env.ROUTER_KIT_T_PLAN_GATE = "0"
+  process.env.ROUTER_KIT_T_COMPLETE_SUMMARY_CHARS = "5"
+  try {
+    const kit = await boot()
+    await inFreshCwd("complete-notice", TODO_OK, async () => {
+      const send = async (parent, child, content, tokens = 1) => {
+        await dispatchedChild(kit, parent, child, child)
+        kit.idle({ sessionID: child, background: [], messages: [{ role: "assistant", tokens_out: tokens, content }] })
+        await __settleIdleNotifyForTest()
+        await flush()
+        return kit.syntheticCalls.filter((call) => call.sessionID === parent)
+      }
+      const complete = await send("complete-parent", "ses_complete", "abc   defghi")
+      assert.equal(complete.length, 1)
+      assert.equal(complete[0].resume, true)
+      assert.match(complete[0].text, /摘要：abc d…（截断）/)
+      assert.match(complete[0].text, /子会话：ses_complete/)
+      const empty = await send("empty-parent", "ses_empty_complete", "", 0)
+      assert.equal(empty.length, 1)
+      assert.match(empty[0].text, /片空回执.*状态=empty-reply/)
+      assert.match(empty[0].text, /（无 assistant 输出、无工具调用）/)
+      assert.match(empty[0].text, /请检查该 worker 的模型链/)
+      process.env.ROUTER_KIT_T_COMPLETE_NOTICE = "0"
+      const legacy = await send("legacy-parent", "ses_legacy", "hello")
+      assert.equal(legacy.length, 1)
+      assert.match(legacy[0].text, /回执可能丢失/)
+      assert.equal(legacy[0].resume, undefined)
+      delete process.env.ROUTER_KIT_T_COMPLETE_NOTICE
+      process.env.ROUTER_KIT_T_IDLE_NOTIFY = "0"
+      assert.equal((await send("disabled-parent", "ses_disabled", "hello")).length, 0)
+    })
+  } finally {
+    for (const name of names) previous[name] === undefined ? delete process.env[name] : process.env[name] = previous[name]
+    __resetForTest()
+  }
+})
+
+test("完成通知：无 messages 时识别 context 空 assistant", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  process.env.ROUTER_KIT_T_PLAN_GATE = "0"
+  try {
+    await inFreshCwd("complete-context-empty", TODO_OK, async () => {
+      let reads = 0
+      kit.ctx.session.context = async () => { reads++; return { data: [{ type: "assistant", content: [] }] } }
+      await dispatchedChild(kit, "ctx-empty-parent", "ctx-empty-call", "ses_ctx_empty")
+      kit.idle({ sessionID: "ses_ctx_empty", background: [] })
+      await __settleIdleNotifyForTest()
+      const notices = kit.syntheticCalls.filter((call) => call.sessionID === "ctx-empty-parent")
+      assert.equal(notices.length, 1)
+      assert.match(notices[0].text, /状态=empty-reply/)
+      assert.match(notices[0].text, /（无 assistant 输出、无工具调用）/)
+      assert.match(notices[0].text, /请检查该 worker 的模型链/)
+      assert.equal(reads, 1)
+    })
+  } finally { delete process.env.ROUTER_KIT_T_PLAN_GATE; __resetForTest() }
+})
+
+test("完成通知：默认释放后重复 idle 不再发送旧告警", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const previous = process.env.ROUTER_KIT_T_IDLE_RELEASE
+  delete process.env.ROUTER_KIT_T_IDLE_RELEASE
+  process.env.ROUTER_KIT_T_PLAN_GATE = "0"
+  try {
+    await inFreshCwd("complete-repeat-empty", TODO_OK, async () => {
+      await dispatchedChild(kit, "repeat-empty-parent", "repeat-empty-call", "ses_repeat_empty")
+      const event = { sessionID: "ses_repeat_empty", background: [], messages: [{ role: "assistant", tokens_out: 0, content: "" }] }
+      kit.idle(event)
+      await __settleIdleNotifyForTest()
+      kit.idle(event)
+      await __settleIdleNotifyForTest()
+      await flush()
+      const notices = kit.syntheticCalls.filter((call) => call.sessionID === "repeat-empty-parent")
+      assert.equal(notices.length, 1)
+      assert.match(notices[0].text, /状态=empty-reply/)
+    })
+  } finally { previous === undefined ? delete process.env.ROUTER_KIT_T_IDLE_RELEASE : process.env.ROUTER_KIT_T_IDLE_RELEASE = previous; delete process.env.ROUTER_KIT_T_PLAN_GATE; __resetForTest() }
+})
+
+test("完成通知后巡检不发超时提醒并静默回收", async () => {
+  const { __settleIdleNotifyForTest, __setStaleNotifierForTest } = await import("../plugin/router-kit-t.js")
+  const notices = []
+  const kit = await boot()
+  __setStaleNotifierForTest(async (sessionID, text) => notices.push({ sessionID, text }))
+  process.env.ROUTER_KIT_T_PLAN_GATE = "0"
+  process.env.ROUTER_KIT_T_IDLE_RELEASE = "0"
+  try {
+    await inFreshCwd("complete-sweep", TODO_OK, async () => {
+      await dispatchedChild(kit, "sweep-parent", "sweep-call", "ses_sweep_complete")
+      kit.idle({ sessionID: "ses_sweep_complete", background: [] })
+      await __settleIdleNotifyForTest()
+      __backdateInflightForTest("sweep-parent", 30 * 60 * 1000)
+      __sweepInflightForTest()
+      await flush()
+      assert.equal(notices.length, 1)
+      assert.match(notices[0].text, /片完成/)
+      assert.equal(__inflightSnapshotForTest("sweep-parent").length, 0)
+    })
+  } finally {
+    delete process.env.ROUTER_KIT_T_PLAN_GATE
+    delete process.env.ROUTER_KIT_T_IDLE_RELEASE
+    __setStaleNotifierForTest(null)
+    __resetForTest()
+  }
+})
+
+test("完成通知：宿主 idle 无 messages 时从 session.context 读取摘要", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const previous = process.env.ROUTER_KIT_T_PLAN_GATE
+  process.env.ROUTER_KIT_T_PLAN_GATE = "0"
+  const kit = await boot()
+  const calls = []
+  kit.ctx.session.context = async (input) => {
+    calls.push(input)
+    return [{ type: "assistant", content: [{ type: "reasoning", text: "hidden" }, { type: "text", text: "真实回执" }] }]
+  }
+  try {
+    await inFreshCwd("complete-context", TODO_OK, async () => {
+      await dispatchedChild(kit, "context-parent", "context-call", "ses_context_child")
+      kit.idle({ sessionID: "ses_context_child", background: [] })
+      await __settleIdleNotifyForTest()
+      assert.deepEqual(calls, [{ sessionID: "ses_context_child" }])
+      assert.match(kit.syntheticCalls.find((call) => call.sessionID === "context-parent").text, /摘要：真实回执/)
+    })
+  } finally {
+    previous === undefined ? delete process.env.ROUTER_KIT_T_PLAN_GATE : process.env.ROUTER_KIT_T_PLAN_GATE = previous
     __resetForTest()
   }
 })
@@ -4435,7 +4565,7 @@ test("idle 通知②：同一子会话重复 idle -> 只注入一次（记录没
       await __settleIdleNotifyForTest()
       assert.equal(notices.length, 1, "每片只注入一次，不刷屏")
       assert.equal(__inflightCountForTest("sess-once"), 1, "通知与释放互相独立：RELEASE=0 时记录仍在")
-      assert.equal(__inflightSnapshotForTest("sess-once")[0].notifiedIdle, true, "标记落在记录上")
+      assert.equal(__inflightSnapshotForTest("sess-once")[0].notifiedComplete, true, "标记落在记录上")
     })
   } finally {
     __setStaleNotifierForTest(null)
@@ -6769,6 +6899,10 @@ test("canceltool⑤：4 槽占满时 router_cancel 照常可用；只还掉确�
       assert.equal(__inflightSnapshotForTest("sess-full").filter((record) => record.pending === true).length, 3)
       const result = JSON.parse((await kit.tool("router_cancel").execute({ all: true }, { sessionID: "sess-full" })).content)
       assert.deepEqual(result.cancelled, ["ses-live"], "名额满了照样能撤")
+      kit.idle({ sessionID: "ses-live", background: [], messages: [{ role: "assistant", tokens_out: 1, content: "late" }] })
+      const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+      await __settleIdleNotifyForTest()
+      assert.equal(kit.syntheticCalls.filter((call) => call.sessionID === "sess-full").length, 0, "取消后迟到 idle 不发完成通知")
       assert.equal(__inflightCountForTest("sess-full"), 3, "确认撤掉的那一格归还，3 条 pending 仍占槽")
       assert.deepEqual(
         __inflightSnapshotForTest("sess-full").filter((record) => record.pending === true).length,
@@ -10083,6 +10217,103 @@ function assertRpcOutput(definition, method, output) {
   const errors = validateAgainstSchema(definition.methods[method].output, output)
   assert.deepEqual(errors, [], `${method} 的输出不符合 rpc.js 契约：\n${errors.join("\n")}`)
 }
+
+async function pendingFixture(run, retry = "1") {
+  const names = ["ROUTER_KIT_OPENCODE_DIR", "ROUTER_KIT_T_PENDING_RETRY", "ROUTER_KIT_T_PENDING_RETRY_MS"]
+  const previous = Object.fromEntries(names.map(name => [name, process.env[name]]))
+  __resetForTest()
+  const dir = fixtureDir()
+  writeFileSync(join(dir, "opencode.jsonc"), JSON.stringify({ provider: { example: { options: { apiKey: "secret-pending-canary" }, models: { main: {}, waiting: {} } } } }))
+  useOpencodeDir(dir)
+  process.env.ROUTER_KIT_T_PENDING_RETRY = retry
+  process.env.ROUTER_KIT_T_PENDING_RETRY_MS = "20"
+  try { await run() } finally {
+    __resetForTest()
+    for (const name of names) previous[name] === undefined ? delete process.env[name] : process.env[name] = previous[name]
+  }
+}
+
+test("pending：保留已有绑定并在 runtime 恢复后自动重绑，RPC schema 合法", async () => {
+  await pendingFixture(async () => {
+    const models = [catalogModel("main")]
+    const registry = fakeRegistry(["router"])
+    const kit = await boot({ agent: registry, roles: { router: "example/main" }, models })
+    const { definition, handlers } = rpcOf(kit)
+    assert.equal((await handlers.getModelMap({})).roleStates.router.state, "bound")
+    models.length = 0
+    await (await import("../plugin/router-kit-t.js")).bindAgentModels(kit.ctx, "pending regression")
+    const pending = await handlers.getModelMap({})
+    assertRpcOutput(definition, "getModelMap", pending)
+    assert.deepEqual(pending.roleStates.router, { state: "pending", reason: "配置声明但 runtime 未确认" })
+    assert.deepEqual(pending.bindingRefs.router, { providerID: "example", id: "main" })
+    assert.equal(registry.docs.get("router").model.id, "main")
+    const transformsBeforeRecovery = registry.transformCalls
+    models.push(catalogModel("main"))
+    await waitFor(() => registry.transformCalls > transformsBeforeRecovery, { label: "automatic pending recovery" })
+    assert.equal((await handlers.getModelMap({})).roleStates.router.state, "bound")
+    assert.equal(registry.docs.get("router").model.id, "main")
+  })
+})
+
+test("pending：未声明直接拒绝，日志列出清单和角色类别且不泄露密钥", async () => {
+  await pendingFixture(async () => {
+    const before = existsSync(process.env.ROUTER_KIT_T_LOG_FILE) ? readFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "utf8").length : 0
+    const kit = await boot({ agent: fakeRegistry(["router", "rt-builder"]), roles: { router: "example/waiting", "rt-builder": "example/undeclared" }, models: [] })
+    const { definition, handlers } = rpcOf(kit)
+    const map = await handlers.getModelMap({})
+    assertRpcOutput(definition, "getModelMap", map)
+    assert.equal(map.roleStates.router.state, "pending")
+    assert.deepEqual(map.roleStates["rt-builder"], { state: "refused", reason: "配置未声明" })
+    await new Promise(resolve => setTimeout(resolve, 110))
+    const log = readFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "utf8").slice(before)
+    assert.match(log, /model\.list=.*provider\.list=.*available refs=/)
+    assert.match(log, /role=router pending\(/)
+    assert.match(log, /role=rt-builder refused\(配置未声明\)/)
+    assert.doesNotMatch(log, /secret-pending-canary/)
+    assert.doesNotMatch(log, /role=rt-builder pending\(/)
+  })
+})
+
+test("pending：重试最多三次并停止", async () => {
+  await pendingFixture(async () => {
+    const before = existsSync(process.env.ROUTER_KIT_T_LOG_FILE) ? readFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "utf8").length : 0
+    await boot({ agent: fakeRegistry(["router"]), roles: { router: "example/waiting" }, models: [] })
+    const tail = () => readFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "utf8").slice(before)
+    await waitFor(() => tail().includes("retries exhausted"), { label: "retry exhaustion" })
+    await new Promise(resolve => setTimeout(resolve, 120))
+    assert.deepEqual([...tail().matchAll(/pending retry attempt=(\d+)/g)].map(m => Number(m[1])), [1, 2, 3])
+  })
+})
+
+test("pending：关闭开关后不调度重试", async () => {
+  await pendingFixture(async () => {
+    const before = existsSync(process.env.ROUTER_KIT_T_LOG_FILE) ? readFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "utf8").length : 0
+    const kit = await boot({ agent: fakeRegistry(["router"]), roles: { router: "example/waiting" }, models: [] })
+    await new Promise(resolve => setTimeout(resolve, 120))
+    assert.equal((await rpcOf(kit).handlers.getModelMap({})).roleStates.router.state, "pending")
+    assert.doesNotMatch(readFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "utf8").slice(before), /pending retry attempt=/)
+  }, "0")
+})
+
+test("pending：dead 模型保持最近请求失败，不被重试重新绑定", async () => {
+  await pendingFixture(async () => {
+    const models = [catalogModel("main")]
+    const registry = fakeRegistry(["router"])
+    const kit = await boot({ agent: registry, roles: { router: "example/main" }, models })
+    kit.retry({ sessionID: "pending-dead", agent: "router", model: { providerID: "example", id: "main" }, error: { status: 404, message: "model not found" }, attempt: 1, decision: { retry: true } })
+    await waitFor(() => registry.docs.get("router").model === undefined, { label: "dead demotion" })
+    models.length = 0
+    const { bindAgentModels } = await import("../plugin/router-kit-t.js")
+    await bindAgentModels(kit.ctx, "dead regression")
+    const { handlers } = rpcOf(kit)
+    assert.deepEqual((await handlers.getModelMap({})).roleStates.router, { state: "refused", reason: "最近请求失败" })
+    models.push(catalogModel("main"))
+    await new Promise(resolve => setTimeout(resolve, 100))
+    await bindAgentModels(kit.ctx, "dead remains")
+    assert.deepEqual((await handlers.getModelMap({})).roleStates.router, { state: "refused", reason: "最近请求失败" })
+    assert.equal(registry.docs.get("router").model, undefined)
+  })
+})
 
 test('UX：冷启动后首次读取角色表即确认延迟执行的绑定，不需要先发消息', async () => {
   __resetForTest()

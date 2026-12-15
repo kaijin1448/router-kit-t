@@ -124,6 +124,7 @@ const roleDetails = {
   workerVariants: dictionary(string),
   modes: dictionary(string),
   commonFallback: string,
+  roleStates: dictionary(object({ state: string, reason: string })),
 }
 const session = { sessionID: string }
 const issue = object(
