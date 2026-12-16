@@ -385,6 +385,7 @@ function main() {
   plan.push(`复制插件 → ${pkgTarget}`)
   plan.push(`复制 agents → ${path.join(configDir, "agents")}`)
   plan.push(`复制 commands → ${path.join(configDir, "commands")}`)
+  plan.push(`复制规划 Skill → ${path.join(configDir, "skills", "router-kit-t-plan")}`)
 
   const { file: configFile, created } = pickConfigFile(configDir)
   const before = created ? "" : fs.readFileSync(configFile, "utf8")
@@ -411,6 +412,7 @@ function main() {
   const pkgJsonWritten = writeTargetPackageJson(pkgTarget)
   const agents = copyMarkdownDir(path.join(PKG_ROOT, "agents"), path.join(configDir, "agents"))
   const commands = copyMarkdownDir(path.join(PKG_ROOT, "commands"), path.join(configDir, "commands"))
+  copyFile(path.join(PKG_ROOT, "skills/router-kit-t-plan/SKILL.md"), path.join(configDir, "skills/router-kit-t-plan/SKILL.md"))
   owner.commit()
 
   let configNote = "无需改动"

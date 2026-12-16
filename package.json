@@ -20,6 +20,7 @@
     "plugin/gui-experimental.cjs",
     "agents/",
     "commands/",
+    "skills/router-kit-t-plan/SKILL.md",
     "README.md",
     "LICENSE",
     "NOTICE"

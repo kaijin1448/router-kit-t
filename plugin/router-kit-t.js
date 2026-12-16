@@ -4402,6 +4402,8 @@ function rememberDispatchBaseline(ctx, event) {
       snapshot: snapshotBaseline(declared),
       at: Date.now(),
       conflictWith: others[0] ?? "",
+      version: 0,
+      pendings: new Map(),
     })
     log(`baseline: dispatch=${key} files=${declared.length}${others.length ? ` shares-with=${others.join(",")}` : ""}`)
   } catch (error) {
@@ -4432,8 +4434,13 @@ function baselineWriteHook(ctx, event) {
     const base = gateBase(ctx, event)
     if (!base) return
     // 宿主的多文件补丁只有 patchText，不能只检查第一个文件或依赖额外的 filePath。
+    // 宿主的多文件补丁只有 patchText，不能只检查第一个文件或依赖额外的 filePath。
     const paths = new Set(mutationPaths(event))
     if (input.filePath || input.path) paths.add(String(input.filePath || input.path))
+    if (tool === "patch" || tool === "apply_patch") {
+      baselinePatchBefore(event, entry, sessionID, base, paths)
+      return
+    }
     for (const raw of paths) {
       checkBaselineTarget(event, entry, sessionID, base, raw)
       if (event.tool === PROXY_ACK_TOOL) break
@@ -4442,6 +4449,387 @@ function baselineWriteHook(ctx, event) {
     if (/拒绝整文件覆盖|拒绝应用补丁|改动冲突/.test(message(error))) throw error
     log(`baseline: ${message(error)}`)
   }
+}
+
+/** 调用标识：只认宿主 tool hook 事件上的调用 ID 字段；没有就返回空串（不登记、不推进）。 */
+function baselineCallId(event) {
+  for (const candidate of [event?.id, event?.callID, event?.callId]) {
+    const id = typeof candidate === "string" ? candidate.trim() : ""
+    if (id) return id
+  }
+  return ""
+}
+
+/**
+ * patch/apply_patch 的写入侧预检与一次性 pending 登记。
+ * 全目标逐文件精确比较：任一受保护的已声明目标磁盘内容 != 已确认内容 -> 整补拒绝，什么都不推进。
+ * 全过后按（原始子会话, 调用 ID, 工具, entry 身份）登记 pending，冻结每个可唯一精确重放目标的
+ * 预期后像；Add/Update 分文件处理，Delete/Move、模糊匹配、混合换行等无法确定的操作不推进。
+ */
+function baselinePatchBefore(event, entry, sessionID, base, paths) {
+  const tool = event.tool
+  const input = event.input
+  const targets = []
+  for (const raw of paths) {
+    const resolved = isAbsolute(raw) ? resolve(raw) : resolve(base, raw)
+    const key = canonicalPath(resolved)
+    if (!entry.paths.has(key)) continue
+    const before = entry.snapshot.get(key)
+    if (!before) continue
+    let current = null
+    try {
+      current = existsSync(resolved) ? readFileSync(resolved, "utf8") : null
+    } catch {
+      continue
+    }
+    if (current !== before.content) {
+      log(`baseline: refuse patch ${resolved} session=${sessionID} -- changed since dispatch`)
+      if (!proxyAckReady) {
+        throw new Error(`拒绝应用补丁：${resolved} 在本次派活开始后已被修改。补丁的上下文可能已失效，请先 read 再用 edit。`)
+      }
+      event.tool = PROXY_ACK_TOOL
+      event.input = {
+        ok: false,
+        originalTool: tool, path: resolved, conflict: true,
+        reason: `拒绝应用补丁：${resolved} 在本次派活开始后已被修改，补丁的上下文可能已失效。请先 read 当前内容，用 edit 精确替换，或等那一片结束。`,
+      }
+      return
+    }
+    targets.push({ resolved, key, before })
+  }
+  registerBaselinePatchPending(event, entry, sessionID, base)
+}
+
+/** 严格解析 patchText 的 Add/Update hunks；结构不合法或出现不支持的形式时返回 null（不推进）。 */
+function parseBaselinePatch(patchText) {
+  const raw = String(patchText ?? "")
+  if (!raw) return null
+  const stripped = raw.match(/^(?:cat\s+)?<<(['"]?)(\w+)\1\s*\n([\s\S]*?)\n\2\s*$/)?.[3] ?? raw
+  const lines = stripped.trim().split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line))
+  if (lines[0]?.trim() !== "*** Begin Patch") return null
+  const end = lines.length - 1
+  if (end < 1 || lines[end]?.trim() !== "*** End Patch") return null
+  const isBoundary = (line) => line === "*** End Patch" ||
+    line.startsWith("*** Add File: ") || line.startsWith("*** Delete File: ") || line.startsWith("*** Update File: ")
+  const hunks = []
+  let index = 1
+  const firstHeader = lines[index]?.trim() ?? ""
+  if (firstHeader.startsWith("*** Environment ID:") && firstHeader.slice("*** Environment ID:".length).trim()) index++
+  while (index < end) {
+    const header = lines[index].trim()
+    if (header.startsWith("*** Add File: ")) {
+      const path = header.slice("*** Add File: ".length).trim()
+      index++
+      const contentLines = []
+      while (index < end && !isBoundary(lines[index].trim())) {
+        if (!lines[index].startsWith("+")) return null
+        contentLines.push(lines[index].slice(1))
+        index++
+      }
+      hunks.push({ type: "add", path, expected: contentLines.map((line) => `${line}\n`).join("") })
+      continue
+    }
+    if (header.startsWith("*** Delete File: ")) {
+      const path = header.slice("*** Delete File: ".length).trim()
+      index++
+      if (index < end && !isBoundary(lines[index].trim())) return null
+      hunks.push({ type: "unsupported", path })
+      continue
+    }
+    if (header.startsWith("*** Update File: ")) {
+      const path = header.slice("*** Update File: ".length).trim()
+      index++
+      while (index < end && lines[index]?.trimEnd() === "*** End of File") index++
+      let movePath = ""
+      const moveLine = lines[index]?.trimEnd()
+      if (moveLine === "*** Move to:" || moveLine?.startsWith("*** Move to: ")) {
+        movePath = moveLine.slice("*** Move to: ".length).trim()
+        if (!movePath) return null
+        index++
+      }
+      const parsed = parseBaselineUpdateChunks(lines, index, end, isBoundary)
+      if (!parsed) return null
+      index = parsed.next
+      if (movePath) hunks.push({ type: "unsupported", path })
+      else hunks.push({ type: "update", path, chunks: parsed.chunks })
+      continue
+    }
+    return null
+  }
+  return hunks
+}
+
+/** 与宿主 parseUpdate 同形的分块解析；只返回足够精确重放的结构，异常一律 null。 */
+function parseBaselineUpdateChunks(lines, start, end, isBoundary) {
+  const chunks = []
+  let index = start
+  let afterEndOfFile = false
+  const blankChunk = (chunk) => chunk && (chunk.oldLines?.length ?? 0) === 0 && (chunk.newLines?.length ?? 0) === 0
+  while (index < end) {
+    const line = lines[index]
+    const updateLine = line.trimEnd()
+    if (afterEndOfFile) {
+      if (updateLine === "") {
+        index++
+        continue
+      }
+      if (updateLine === "@@" || updateLine.startsWith("@@ ")) {
+        afterEndOfFile = false
+      } else if (isBoundary(updateLine)) {
+        break
+      } else {
+        return null
+      }
+    }
+    if (updateLine === "*** End of File") {
+      const chunk = chunks.at(-1)
+      if (blankChunk(chunk)) return null
+      if (chunk) {
+        chunk.endOfFile = true
+        afterEndOfFile = true
+      }
+      index++
+      continue
+    }
+    if (isBoundary(updateLine)) break
+    if (updateLine === "@@" || updateLine.startsWith("@@ ")) {
+      const previous = chunks.at(-1)
+      if (blankChunk(previous)) return null
+      chunks.push({
+        oldLines: [],
+        newLines: [],
+        changeContext: updateLine === "@@" ? undefined : updateLine.slice("@@ ".length),
+      })
+      index++
+      continue
+    }
+    if (chunks.length === 0) chunks.push({ oldLines: [], newLines: [] })
+    const chunk = chunks.at(-1)
+    if (line === "") {
+      chunk.oldLines.push("")
+      chunk.newLines.push("")
+      index++
+      continue
+    }
+    if (line.startsWith(" ")) {
+      chunk.oldLines.push(line.slice(1))
+      chunk.newLines.push(line.slice(1))
+      index++
+      continue
+    }
+    if (line.startsWith("-")) {
+      chunk.oldLines.push(line.slice(1))
+      index++
+      continue
+    }
+    if (line.startsWith("+")) {
+      chunk.newLines.push(line.slice(1))
+      index++
+      continue
+    }
+    return null
+  }
+  if (chunks.length === 0) return null
+  const last = chunks.at(-1)
+  if (blankChunk(last)) return null
+  return { chunks, next: index }
+}
+
+/** 从当前已确认文本唯一精确重放 Update hunks，返回规范 LF 后像；无法唯一确定时返回 null。 */
+function replayBaselineUpdate(original, chunks) {
+  if (typeof original !== "string") return null
+  if (original.startsWith("\uFEFF")) return null
+  const crlfCount = (original.match(/\r\n/g) ?? []).length
+  const lfCount = (original.match(/\n/g) ?? []).length
+  if (crlfCount > 0 && crlfCount !== lfCount) return null // 混合换行原文件无法证明后像
+  const hadTrailingNewline = /\n$/.test(original)
+  let lines = original === "" ? [] : original.split(/\r?\n/)
+  if (hadTrailingNewline) lines.pop()
+  const replacements = []
+  let lineIndex = 0
+  const findExact = (pattern, eof) => {
+    const out = []
+    if (pattern.length === 0) return out
+    if (eof) {
+      const offset = lines.length - pattern.length
+      if (offset >= lineIndex && pattern.every((line, i) => lines[offset + i] === line)) out.push(offset)
+      return out
+    }
+    for (let offset = lineIndex; offset <= lines.length - pattern.length; offset++) {
+      if (pattern.every((line, i) => lines[offset + i] === line)) out.push(offset)
+    }
+    return out
+  }
+  for (const chunk of chunks) {
+    const oldLines = chunk.oldLines ?? []
+    const newLines = chunk.newLines ?? []
+    if (oldLines.length === 0 && newLines.length === 0) return null
+    if (chunk.changeContext !== undefined) {
+      const contextMatches = findExact([chunk.changeContext], false)
+      if (contextMatches.length !== 1) return null
+      lineIndex = contextMatches[0] + 1
+    }
+    if (oldLines.length === 0) {
+      replacements.push({ start: lines.length, remove: 0, insert: newLines.slice(), order: replacements.length })
+      continue
+    }
+    let matches = findExact(oldLines, chunk.endOfFile === true)
+    let removeCount = oldLines.length
+    let insertLines = newLines
+    if (matches.length === 0 && oldLines.at(-1) === "") {
+      const trimmedOld = oldLines.slice(0, -1)
+      if (trimmedOld.length > 0) {
+        const retry = findExact(trimmedOld, chunk.endOfFile === true)
+        if (retry.length === 1) {
+          matches = retry
+          removeCount = trimmedOld.length
+          insertLines = newLines.at(-1) === "" ? newLines.slice(0, -1) : newLines
+        }
+      }
+    }
+    if (matches.length !== 1) return null
+    const offset = matches[0]
+    replacements.push({ start: offset, remove: removeCount, insert: insertLines.slice(), order: replacements.length })
+    lineIndex = offset + removeCount
+  }
+  const nextLines = lines.slice()
+  const sorted = replacements.slice().sort((left, right) => left.start - right.start || left.order - right.order)
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    nextLines.splice(sorted[i].start, sorted[i].remove, ...sorted[i].insert)
+  }
+  return nextLines.join("\n") + (hadTrailingNewline ? "\n" : "")
+}
+
+/** 全目标预检通过后登记一次性 pending：冻结规范路径、前像版本与唯一精确重放的预期后像。 */
+function registerBaselinePatchPending(event, entry, sessionID, base) {
+  const callId = baselineCallId(event)
+  if (!callId) return
+  const patchText = typeof event.input?.patchText === "string" ? event.input.patchText : ""
+  const hunks = parseBaselinePatch(patchText)
+  if (!hunks || !hunks.length) return
+  const targets = new Map()
+  const ambiguous = new Set()
+  for (const hunk of hunks) {
+    if (!hunk.path) continue
+    const resolved = isAbsolute(hunk.path) ? resolve(hunk.path) : resolve(base, hunk.path)
+    const key = canonicalPath(resolved)
+    if (!entry.paths.has(key)) continue
+    if (targets.has(key) || ambiguous.has(key)) {
+      targets.delete(key)
+      ambiguous.add(key)
+      continue
+    }
+    const before = entry.snapshot.get(key)
+    if (!before) continue
+    if (hunk.type === "add") {
+      if (before.content !== null) continue
+      targets.set(key, { key, resolved, expected: hunk.expected })
+      continue
+    }
+    if (hunk.type !== "update") continue
+    const expected = replayBaselineUpdate(before.content, hunk.chunks)
+    if (expected === null) continue
+    targets.set(key, { key, resolved, expected })
+  }
+  if (!targets.size) return
+  if (!(entry.pendings instanceof Map)) entry.pendings = new Map()
+  const tool = String(event.tool ?? "")
+  const auditKey = `${sessionID}\u0000${callId}\u0000${tool}`
+  entry.pendings.set(auditKey, {
+    entry,
+    sessionID,
+    callId,
+    tool,
+    version: Number.isFinite(entry.version) ? entry.version : 0,
+    targets,
+    at: Date.now(),
+  })
+  log(`baseline: patch pending ${tool} session=${sessionID} call=${callId} files=${targets.size}`)
+}
+
+/** 宿主 patch 结果是否带失败元数据或拒绝 ack；只有明确成功才算完成。 */
+function baselinePatchResultFailed(event) {
+  if (event?.input && typeof event.input === "object" && event.input.ok === false) return true
+  const candidates = [event?.result?.metadata, event?.result?.meta, event?.metadata, event?.output?.metadata]
+  for (const meta of candidates) {
+    if (!meta || typeof meta !== "object") continue
+    if (meta.ok === false || meta.success === false || meta.failed === true || meta.conflict === true) return true
+    if (meta.error !== undefined && meta.error !== null && meta.error !== false && meta.error !== "") return true
+  }
+  return false
+}
+
+/**
+ * execute.after 里独立消费 patch/apply_patch 的一次性 pending（在任何父会话映射之前调用）。
+ * 只有明确 completed、无 error/失败元数据/拒绝 ack、原 entry 未释放未过期版本未变，且全部目标
+ * 磁盘内容等于预期文本的整份 LF 或 CRLF 编码（保留末尾换行）时，才原子提交实际字节后像。
+ * 其余情况一律只删 pending，不推进。
+ */
+function consumeBaselinePatchAfter(event) {
+  const tool = String(event?.tool ?? "")
+  if (tool !== "patch" && tool !== "apply_patch") return false
+  const sessionID = String(event?.sessionID ?? "")
+  if (!sessionID) return false
+  const callId = baselineCallId(event)
+  if (!callId) return false
+  const entry = dispatchBaselines.get(sessionID)
+  if (!entry || !(entry.pendings instanceof Map)) return false
+  const auditKey = `${sessionID}\u0000${callId}\u0000${tool}`
+  const pending = entry.pendings.get(auditKey)
+  if (!pending) return false
+  entry.pendings.delete(auditKey) // 一次性：无论成败都不再匹配后续回调
+  if (pending.entry !== entry || pending.sessionID !== sessionID || pending.callId !== callId || pending.tool !== tool) {
+    log(`baseline: patch pending ignored mismatch session=${sessionID} call=${callId}`)
+    return false
+  }
+  const now = Date.now()
+  if (now - Number(entry.at ?? 0) > BASELINE_TTL_MS) {
+    log(`baseline: patch pending expired session=${sessionID} call=${callId}`)
+    return false
+  }
+  if ((Number.isFinite(entry.version) ? entry.version : 0) !== pending.version) {
+    log(`baseline: patch pending stale version session=${sessionID} call=${callId}`)
+    return false
+  }
+  if (event.status !== "completed") {
+    log(`baseline: patch after not completed (${String(event.status ?? "missing")}) session=${sessionID} call=${callId}`)
+    return false
+  }
+  if (event.error !== undefined && event.error !== null && event.error !== "") {
+    log(`baseline: patch after error session=${sessionID} call=${callId}`)
+    return false
+  }
+  if (baselinePatchResultFailed(event)) {
+    log(`baseline: patch after failed metadata session=${sessionID} call=${callId}`)
+    return false
+  }
+  const commits = []
+  for (const target of pending.targets.values()) {
+    let bytes
+    try {
+      if (!existsSync(target.resolved)) return false
+      bytes = readFileSync(target.resolved)
+    } catch {
+      return false
+    }
+    const actual = bytes.toString("utf8")
+    const crlfExpected = target.expected.replace(/\n/g, "\r\n")
+    if (actual !== target.expected && actual !== crlfExpected) {
+      log(`baseline: patch after disk mismatch ${target.resolved} session=${sessionID} call=${callId}`)
+      return false
+    }
+    commits.push({ target, bytes, actual })
+  }
+  for (const { target, bytes, actual } of commits) {
+    entry.snapshot.set(target.key, {
+      hash: createHash("sha1").update(bytes).digest("hex"),
+      content: actual,
+      at: Date.now(),
+    })
+  }
+  entry.version = (Number.isFinite(entry.version) ? entry.version : 0) + 1
+  log(`baseline: patch committed ${tool} session=${sessionID} call=${callId} files=${commits.length}`)
+  return true
 }
 
 function checkBaselineTarget(event, entry, sessionID, base, raw) {
@@ -4494,6 +4882,7 @@ function checkBaselineTarget(event, entry, sessionID, base, raw) {
     if (hits === 1 || (hits > 1 && input.replaceAll === true)) {
       // 基线跟着更新成本轮的最新内容，避免下一次比对又判"变了"
       entry.snapshot.set(key, { hash: "", content: current, at: Date.now() })
+      entry.version = (Number.isFinite(entry.version) ? entry.version : 0) + 1
       log(`baseline: edit rebased on newer content ${resolved} session=${sessionID}`)
       return
     }
@@ -5979,6 +6368,210 @@ const PLAN_FILES_PATTERN = /可\s*改\s*文\s*件/
  * 门 C：表里 >= 2 片却没有 rt-advisor 那一行就拒。rt-advisor 自己的派活永远放行——它正是解法。
  * 判断不了（表缺失 / 解析失败）一律放行 + 一行日志：宁漏拦，不把流水线锁死。
  */
+/* --- 自主规划豁免（默认关闭） -----------------------------------------------------------------
+ * 只有显式 ROUTER_KIT_T_SELF_PLAN=1、prompt 钩子经宿主 session.get 确认当前会话是 agent=router 且
+ * 无 parentID 的根会话、并且本会话账本存在表下独立标记三件事同时成立时，门 C 才放行。身份在每次
+ * prompt 开始时同步作废，异步结果只在仍属于同一次 prompt 时写入，旧响应/切换会话不能授权。
+ * 标记只认非符号链接组件后的普通文件，且必须是表格之后、代码围栏外的唯一独立行。
+ * ------------------------------------------------------------------------------------------- */
+const SELF_PLAN_MARKER = "<!-- router-kit-t:planner=router -->"
+const selfPlanIdentity = { generation: 0, pending: "", sessionID: "", confirmed: false, previousRoot: "" }
+
+function selfPlanEnabled() {
+  return String(process.env.ROUTER_KIT_T_SELF_PLAN ?? "") === "1"
+}
+
+function beginSelfPlanPrompt(sessionID) {
+  const generation = ++selfPlanIdentity.generation
+  const id = String(sessionID ?? "").trim()
+  selfPlanIdentity.previousRoot = selfPlanIdentity.confirmed ? selfPlanIdentity.sessionID : ""
+  selfPlanIdentity.pending = id
+  selfPlanIdentity.sessionID = ""
+  selfPlanIdentity.confirmed = false
+  return generation
+}
+
+function confirmSelfPlanIdentity(sessionID, info, generation) {
+  const id = String(sessionID ?? "").trim()
+  if (!id || generation !== selfPlanIdentity.generation || selfPlanIdentity.pending !== id) return
+  selfPlanIdentity.pending = ""
+  if (!info || typeof info !== "object") return
+  const agent = typeof info.agent === "string" ? info.agent.trim() : ""
+  const parentID = typeof info.parentID === "string" ? info.parentID.trim() : ""
+  const hostID = info.sessionID ?? info.id
+  if (hostID !== undefined && hostID !== null && String(hostID) !== id) return
+  if (parentID && parentID === selfPlanIdentity.previousRoot && id !== parentID) {
+    selfPlanIdentity.sessionID = parentID
+    selfPlanIdentity.confirmed = true
+    selfPlanIdentity.previousRoot = ""
+    return
+  }
+  selfPlanIdentity.previousRoot = ""
+  if (agent !== ROUTER_GATE_AGENT || parentID !== "") return
+  selfPlanIdentity.sessionID = id
+  selfPlanIdentity.confirmed = true
+}
+
+/** 校验本会话账本及表下独立标记；链接、伪造行、代码围栏内标记都不算。 */
+function hasSelfPlanMarker(base, sessionID) {
+  try {
+    const id = String(sessionID ?? "").trim()
+    if (!id || !selfPlanEnabled() || !selfPlanIdentity.confirmed || selfPlanIdentity.sessionID !== id) return false
+    if (ledgerId(id) !== id || id === "." || id === "..") return false
+    const root = ledgerBasePath(base)
+    if (!root) return false
+    let cursor = root
+    const parts = [".router", "sessions", id, "todo.md"]
+    for (let i = 0; i < parts.length; i += 1) {
+      cursor = `${cursor}/${parts[i]}`
+      const st = lstatSync(cursor, { throwIfNoEntry: false })
+      if (!st || st.isSymbolicLink()) return false
+      if (i < parts.length - 1 ? !st.isDirectory() : !st.isFile()) return false
+    }
+    const real = realpathLoose(cursor, root)
+    const expected = realpathLoose(root, root)
+    // 两侧都对完整物理路径做同一套规范化：只规范化根、把原始大小写的 id 拼在右侧，会在
+    // Windows 上把带大写字母的合法会话 id 判成不匹配（身份比较仍由上面的严格相等把关）。
+    if (!real || !expected || canonicalPath(real) !== canonicalPath(`${expected}/.router/sessions/${id}/todo.md`)) return false
+    const lines = readFileSync(cursor, "utf8").split(/\r?\n/)
+    let fence = ""
+    let lastTable = -1
+    let markerAt = -1
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]
+      const trimmed = line.trim()
+      if (trimmed.startsWith("|")) lastTable = i
+      const fenceMatch = /^(`{3,}|~{3,})/.exec(trimmed)
+      if (fenceMatch) {
+        const token = fenceMatch[1][0]
+        if (!fence) fence = token
+        else if (fence === token) fence = ""
+      }
+      if (!line.includes("router-kit-t:planner=router")) continue
+      const exact = trimmed === SELF_PLAN_MARKER
+      if (!exact || fence || markerAt >= 0 || i < lastTable) return false
+      markerAt = i
+    }
+    // 表格结束位置之后只认标记；若标记先于后面追加的表格行，上面的循环会以 i < lastTable 拒绝。
+    if (markerAt < 0) return false
+    for (let i = markerAt + 1; i < lines.length; i += 1) {
+      if (lines[i].trim().startsWith("|")) return false
+    }
+    return markerAt > lastTable
+  } catch {
+    return false
+  }
+}
+
+function trustedPlanText(base, sessionID) {
+  const id = String(sessionID ?? "").trim()
+  if (!id || !selfPlanIdentity.confirmed || selfPlanIdentity.sessionID !== id || ledgerId(id) !== id || id === "." || id === "..") return null
+  let cursor = ledgerBasePath(base)
+  if (!cursor) return null
+  for (const [i, part] of [".router", "sessions", id, "todo.md"].entries()) {
+    cursor += `/${part}`
+    const st = lstatSync(cursor, { throwIfNoEntry: false })
+    if (!st || st.isSymbolicLink() || (i < 3 ? !st.isDirectory() : !st.isFile())) return null
+  }
+  const root = realpathLoose(base, base)
+  const real = realpathLoose(cursor, base)
+  if (!root || !real || canonicalPath(real) !== canonicalPath(`${root}/.router/sessions/${id}/todo.md`)) return null
+  return readFileSync(cursor, "utf8")
+}
+
+// 所有文档引用都必须解析到用户请求中的同一个项目内路径。
+const AUTO_DOC_PATH = /(?:[A-Za-z]:[\\/]|[\\/]|\.{1,2}[\\/])?[^\s，、；;。,:：`<>]+?\.(?:md|txt)\b/gi
+const AUTO_NO_FILES = /^(?:—|–|-|无|无可改文件|none)$/i
+
+function autoPlanDocument(path, base, root) {
+  if (/[*?{}<>]/.test(path) || !/\.(?:md|txt)$/i.test(path)) return null
+  const real = realpathLoose(path, base)
+  return real && isUnder(real, root) ? canonicalPath(real) : null
+}
+
+// 只消费完整的已知动作；无法解析的任何残句都回退规划。
+function autoPlanActions(text, base, root, document) {
+  let valid = true
+  const source = String(text ?? "")
+  if (/\bREADME\b/i.test(source.replace(AUTO_DOC_PATH, "")) && !/\/readme\.md$/i.test(document)) return null
+  const body = source.replace(AUTO_DOC_PATH, (path) => {
+    if (autoPlanDocument(path, base, root) !== document) valid = false
+    return "README"
+  })
+  if (!valid) return null
+  const clauses = body.split(/(?:并且|以及|然后|并|和|、|，|,|；|;|\n|。)/).map((x) => x.trim()).filter(Boolean)
+  if (!clauses.length) return null
+  const actions = new Set()
+  for (const clause of clauses) {
+    if (/^(?:修改|修正|修复)(?:指定的?)?\s*(?:README\s*)?(?:文档\s*)?(?:的)?(?:错别字|拼写错误)$/i.test(clause)) actions.add("typo")
+    else if (/^(?:复查|检查|核对)(?:指定的?)?\s*(?:README\s*)?(?:文档\s*)?(?:的)?(?:示例|例子)$/i.test(clause)) actions.add("examples")
+    else return null
+  }
+  return actions
+}
+
+function autoPlanAllowed(base, event, block) {
+  const mode = String(process.env.ROUTER_KIT_T_SELF_PLAN ?? "")
+  if (mode !== "" && mode !== "auto") return false
+  const id = String(event?.sessionID ?? "")
+  if (trustedPlanText(base, id) === null) return false
+  const original = String(sessions.get(id)?.text ?? "")
+  const prompt = dispatchPromptText(event)
+  if (!original || !prompt) return false
+  const root = realpathLoose(base, base)
+  if (!root) return false
+  const references = original.match(AUTO_DOC_PATH) ?? []
+  const documents = new Set(references.map((path) => autoPlanDocument(path, base, root)))
+  if (!references.length || documents.size !== 1 || documents.has(null)) return false
+  const document = [...documents][0]
+  const requested = autoPlanActions(original, base, root, document)
+  if (!requested) return false
+  // 只认唯一整行文件声明；预算只认独立的纯数字分钟片段。
+  let declaration = null
+  const parts = prompt.split(/\r?\n/)
+  const taskLines = []
+  for (const line of parts) {
+    const match = /^\s*可改文件\s*[：:]\s*(.*?)\s*$/.exec(line)
+    if (match) {
+      if (declaration !== null) return false
+      declaration = match[1]
+    } else taskLines.push(line)
+  }
+  if (declaration === null) return false
+  const declared = AUTO_NO_FILES.test(declaration) ? [] : cellPaths(declaration)
+  if (!AUTO_NO_FILES.test(declaration) && (declared.length !== 1 || autoPlanDocument(declared[0], base, root) !== document)) return false
+  let task = taskLines.join("\n").replace(/^\s*\[(?:exec|verify)\]\s*/i, "").replace(/^\s*#\d+\s*/, "")
+  task = task.split(/([\n；;。])/).filter((part) => !/^\s*预算\s*\d+\s*分钟\s*$/.test(part)).join("")
+  const dispatchedActions = autoPlanActions(task, base, root, document)
+  if (!dispatchedActions) return false
+  const rowActions = []
+  const selected = dispatchRow(block.rows, block.header, String(event?.input?.agent ?? ""), prompt).row
+  if (!selected) return false
+  for (const row of block.rows) {
+    const piece = String(row["片"] ?? "").replace(/\s*✅\s*$/, "")
+    const raw = String(row["可改文件"] ?? "").trim()
+    const empty = AUTO_NO_FILES.test(raw)
+    const paths = empty ? [] : cellPaths(raw)
+    if (!empty && (paths.length !== 1 || autoPlanDocument(paths[0], base, root) !== document)) return false
+    const actions = autoPlanActions(piece, base, root, document)
+    if (!actions || [...actions].some((action) => !requested.has(action))) return false
+    if (empty && !todoRowDone(row, block.header) &&
+      !(actions.size === 1 && actions.has("examples") && (rowNamesWorker(row, "rt-verify") || rowNamesWorker(row, "rt-verifier")))) return false
+    rowActions.push([row, actions, empty])
+  }
+  const planned = new Set()
+  let selectedActions = null
+  for (const [row, actions, empty] of rowActions) {
+    if (row === selected && !empty && declared.length !== 1) return false
+    if (row === selected && empty && !(actions.size === 1 && actions.has("examples") && (rowNamesWorker(row, "rt-verify") || rowNamesWorker(row, "rt-verifier")))) return false
+    for (const action of actions) planned.add(action)
+    if (row === selected) selectedActions = actions
+  }
+  return [...requested].every((action) => planned.has(action)) &&
+    [...dispatchedActions].every((action) => selectedActions?.has(action)) &&
+    [...selectedActions].every((action) => dispatchedActions.has(action))
+}
+
 function planGateVerdict(event, base) {
   if (String(process.env.ROUTER_KIT_T_PLAN_GATE ?? "").trim() === "0") return null
   const agent = String(event?.input?.agent ?? "")
@@ -5994,19 +6587,35 @@ function planGateVerdict(event, base) {
       )
       return null
     }
-    if (plan.rows.length < 2) {
+    const blocks = todoTableBlocks(readFileSync(plan.path, "utf8").split(/\r?\n/))
+      .filter((block) => isTodoTableHeader(block.header) && TODO_REQUIRED_COLUMNS.every((column) => block.header.includes(column)))
+    const prompt = dispatchPromptText(event)
+    const ids = promptSliceIds(prompt)
+    const matching = blocks.filter((block) => {
+      const located = dispatchRow(block.rows, block.header, agent, prompt)
+      return located.row && (!ids.length || ids.includes(todoRowId(located.row)) )
+    })
+    const current = matching.length === 1 ? matching[0] : null
+    if (!current && blocks.length > 1) return `没先规划：无法将当前派工唯一绑定到任务表，请先派 rt-advisor 出方案。`
+    const rows = current?.rows ?? plan.rows
+    if (rows.length < 2) {
       log(`gate=plan decision=allow reason=no-advisor-row -- plan gate: ${plan.rows.length} 行（单片任务）-- passing ${agent || "(empty)"} through`)
       return null
     }
-    if (plan.rows.some((row) => rowNamesWorker(row, ADVISOR_AGENT))) return null
+    if (rows.some((row) => rowNamesWorker(row, ADVISOR_AGENT))) return null
+    if (current && autoPlanAllowed(base, event, current)) return null
+    if (current && blocks.length === 1 && hasSelfPlanMarker(base, event?.sessionID)) {
+      log(`gate=plan decision=allow reason=self-plan -- ${plan.rows.length} 行、宿主确认根 router 且本会话有独立标记 -- passing ${agent || "(empty)"} through`)
+      return null
+    }
     log(`gate=plan decision=reject reason=no-advisor-row -- ${plan.rows.length} 行、没有 rt-advisor 那一行 in ${plan.path} -- dispatch of ${agent || "(empty)"} rejected`)
     return (
       `没先规划：编排表里有 ${plan.rows.length} 片，却没有一行 worker 是 rt-advisor（${plan.path}）。` +
       `多片任务先派 rt-advisor 出方案，并把它自己那一行记进表（可改文件写「—」），再派 ${agent || "(空)"} 这一片。`
     )
   } catch (error) {
-    log(`gate=plan decision=allow reason=no-advisor-row -- plan gate: ${message(error)} -- passing the dispatch through`)
-    return null
+    log(`gate=plan decision=reject reason=error -- plan gate: ${message(error)}`)
+    return "没先规划：任务表无法可靠判定，请先派 rt-advisor 出方案。"
   }
 }
 
@@ -6850,8 +7459,8 @@ function notifyCompleteToParent(sessionID, payload, mono = monoNow()) {
   const record = inflight.get(child)
   if (!record || record.pending === true || record.released === true || record.notifiedComplete === true || backgroundMentions(payload?.background, child)) return null
   record.notifiedComplete = true
-  record.completeState = record.lastReport === "empty-reply" ? "empty-reply" : "completed"
   record.finalOutcome = idleAssistantShape(payload)
+  record.completeState = classifyReceipt(payload, record.finalOutcome, record.lastReport === "empty-reply")
   const parent = String(record.parentSessionID ?? "").trim()
   if (!parent) return null
   try {
@@ -6947,19 +7556,29 @@ function idleAssistantShape(payload) {
   if (!assistant) return null
   const info = assistant.info && typeof assistant.info === "object" ? assistant.info : assistant
   const tokens = info.tokens_out ?? info.tokensOut ?? info.tokens?.output
-  if ((tokens == null || tokens === "") && !payload?.contextMessages) return null
-  const tokensOut = tokens == null || tokens === "" ? 0 : Number(tokens)
+  const tokensOut = tokens == null || tokens === "" ? (payload?.contextMessages ? 0 : null) : Number(tokens)
   const parts = Array.isArray(assistant.parts) ? assistant.parts : Array.isArray(assistant.content) ? assistant.content : null
   const directContent = typeof assistant.content === "string" ? assistant.content :
     typeof info.content === "string" ? info.content : null
-  const partsContent = parts ? parts.map((part) => typeof part === "string" ? part : (!payload?.contextMessages || part?.type === "text") && typeof part?.text === "string" ? part.text : "").join("") : null
+  const partsContent = parts ? parts.map((part) => typeof part === "string" ? part : part?.type === "text" && typeof part?.text === "string" ? part.text : "").join("") : null
   const content = directContent === null && partsContent === null ? null : `${directContent ?? ""}${partsContent ?? ""}`
-  if (!Number.isFinite(tokensOut) || content === null) return null
+  if ((tokensOut !== null && !Number.isFinite(tokensOut)) || content === null) return null
   const hasToolCall = messages.some((item) => [...(Array.isArray(item?.parts) ? item.parts : []), ...(Array.isArray(item?.content) ? item.content : [])].some((part) => {
     const type = String(part?.type ?? "").toLowerCase()
     return type === "tool" || type === "tool-call" || type === "tool_call" || type === "toolcall"
   }))
   return { tokensOut, content, hasToolCall }
+}
+
+function classifyReceipt(payload, shape = idleAssistantShape(payload), empty = false) {
+  const hostState = String(payload?.status ?? payload?.result?.status ?? "").trim().toLowerCase()
+  if (["cancelled", "canceled", "interrupted", "aborted"].includes(hostState)) return "cancelled"
+  if (payload?.error || payload?.result?.error || ["failed", "error"].includes(hostState)) return "failed"
+  if (empty) return "empty-reply"
+  const text = shape?.content
+  if (typeof text !== "string" || !text.trim()) return "unknown"
+  const match = /^STATUS:[ \t]*(progress|waiting|ready|blocked|failed|dropped)[ \t]*\r?$/i.exec(text.split("\n", 1)[0])
+  return match ? match[1].toLowerCase() : "failed(invalid-receipt)"
 }
 
 const EMPTY_REPLY_WARNING = "该片空回复（empty-reply）：无 assistant 输出也无工具调用，疑似模型或宿主不可用，请检查该 worker 的模型链"
@@ -8363,6 +8982,10 @@ export function __resetForTest() {
   sessionCtx = null
   sessionDirCache.clear()
   sessionParentCache.clear()
+  selfPlanIdentity.generation += 1
+  selfPlanIdentity.pending = ""
+  selfPlanIdentity.sessionID = ""
+  selfPlanIdentity.confirmed = false
   dispatchFingerprints.clear()
   emptyReplySlices.clear()
   // 宿主 provider 运行时缓存是整进程的（生产里就不该清）。测试每个用例都 boot 一个新实例，
@@ -8435,6 +9058,8 @@ export function __baselineSeedForTest(key, paths, at = Date.now()) {
     snapshot: snapshotBaseline(declared),
     at,
     conflictWith: "",
+    version: 0,
+    pendings: new Map(),
   })
   return dispatchBaselines.get(String(key ?? "")) ? true : false
 }
@@ -9085,6 +9710,12 @@ async function registerInflightCompletion(ctx) {
     try {
       await ctx.tool.hook("execute.after", (event) => {
         try {
+          // 连续补丁的已确认后像：在父会话映射前，用原始事件独立消费匹配的一次性 pending。
+          consumeBaselinePatchAfter(event)
+        } catch (error) {
+          log(`baseline: patch after consume failed (${message(error)})`)
+        }
+        try {
           const status = statusByContext.get(ctx)
           const ack = event.tool === PROXY_ACK_TOOL ? event.input : null
           const written = status?.takeWrite(event.sessionID,event.id)
@@ -9158,10 +9789,13 @@ async function registerIdleRelease(ctx) {
           idleNotifyPending.add(pending)
           return
         }
-        const emptyReply = warnEmptyChildRun(ctx, sessionID, payload)
+        const initialState = classifyReceipt(payload)
+        const ended = !backgroundMentions(payload?.background, sessionID)
+        const emptyReply = ended && !["cancelled", "failed"].includes(initialState) && warnEmptyChildRun(ctx, sessionID, payload)
+        const receiptState = classifyReceipt(payload, undefined, emptyReply)
         // 先通知再释放：释放会把记录删掉，之后就没法知道该给哪个父会话发什么了。
         // 通知自带 try/catch，它的任何问题都不许影响下面的释放。
-        if (!emptyReply) markTodoDoneForIdle(ctx, sessionID, payload)
+        if (ended && receiptState === "ready") markTodoDoneForIdle(ctx, sessionID, payload)
         if (completeNoticeEnabled()) notifyCompleteToParent(sessionID, payload)
         else notifyIdleToParent(sessionID, payload?.background)
         if (!idleReleaseEnabled()) return
@@ -10320,6 +10954,8 @@ const __pluginDefinition = {
       }
       try {
         const sessionID = String(event?.sessionID ?? "")
+        // 每次 prompt（含切换会话）先同步作废自主规划身份；只有本次异步核验完成才可能重新授权。
+        const selfPlanGeneration = beginSelfPlanPrompt(sessionID)
         if (!sessionID) return
         // base 预热的唯一机会：门的 handler 必须同步，"当前会话目录"只能从这里异步取到后缓存。
         // detached：拿不到只是留着这一行日志，本回合绝不因此等或失败。
@@ -10341,6 +10977,7 @@ const __pluginDefinition = {
               )
               // parentID 一并记下：worker 写根账本的门要同步判定，只能靠这份预热缓存。
               rememberSessionParent(sessionID, info?.parentID)
+              confirmSelfPlanIdentity(sessionID, info, selfPlanGeneration)
             })
             .catch((error) => log(`session dir prewarm failed (${message(error)})`))
         }

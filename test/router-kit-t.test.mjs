@@ -392,7 +392,7 @@ async function boot(options = {}) {
       const needsPrefix = !/^\s*\[(?:exec|verify|plan)\]/i.test(prompt)
       const body = needsPrefix ? `[exec] ${prompt || "legacy test fixture\n可改文件：test/router-kit-t.test.mjs"}` : prompt
       const fixtureEvent = event?.tool === "subagent"
-        ? { ...event, input: { ...event.input, prompt: `${body}\n<!-- fixture ${fixtureId} -->` } }
+        ? { ...event, input: { ...event.input, prompt: event.fixtureExact ? body : `${body}\n<!-- fixture ${fixtureId} -->` } }
         : event
       return toolHooks.get("execute.before")(fixtureEvent)
     },
@@ -3613,6 +3613,423 @@ const dispatchOf = (sessionID, agent, prompt) => ({
 })
 const WITH_FILES = "可改文件：plugin/router-kit-t.js；清单外不要动"
 
+test("self-plan 默认自动允许明确的本地文档两片", async () => {
+  const old = process.env.ROUTER_KIT_T_SELF_PLAN
+  delete process.env.ROUTER_KIT_T_SELF_PLAN
+  const id = "auto-docs"
+  const kit = await boot({ sessions: [{ id, agent: "router" }] })
+  try {
+    await inFreshCwd("auto-docs", undefined, async ({ dir }) => {
+      const file = `${dir.replace(/\\/g, "/")}/README.md`
+      writeScopedTodo(id, [TODO_HEADER, TODO_SEP, todoRow(1, "修改 README 文档错别字", "rt-deep", file, "B1"), todoRow(2, "复查 README 文档示例", "rt-verify", file, "B2")])
+      await kit.say(id, `修改 ${file} 文档错别字并复查示例`)
+      await flush()
+      const input = { agent: "rt-deep", prompt: `[exec] #1 修改 README 文档错别字\n可改文件：${file}` }
+      assert.equal(preflightOf(kit, id, input).ok, true)
+      assert.doesNotThrow(() => kit.toolBefore({ ...dispatchOf(id, input.agent, input.prompt), fixtureExact: true }))
+      await kit.say(id, `修改 ${file} 文档错别字并格式化磁盘`)
+      await flush()
+      assertSelfPlanDispatch(kit, id, input)
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old
+    __resetForTest()
+  }
+})
+
+test("self-plan 自动白名单覆盖续派、未知动作及预检后变更", async () => {
+  const old = process.env.ROUTER_KIT_T_SELF_PLAN
+  try {
+    for (const mode of [undefined, "auto"]) {
+      if (mode === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+      else process.env.ROUTER_KIT_T_SELF_PLAN = mode
+      const id = `auto-flow-${mode ?? "default"}`
+      const child = `${id}-child`
+      const kit = await boot({ sessions: [{ id, agent: "router" }, { id: child, agent: "rt-deep", parentID: id }] })
+      let callSeq = 0
+      const dispatch = (input) => ({ ...dispatchOf(id, input.agent, input.prompt), fixtureExact: true, callID: `${id}-${++callSeq}` })
+      await inFreshCwd(id, undefined, async ({ dir }) => {
+        const file = `${dir.replace(/\\/g, "/")}/README.md`
+        const table = (first = "修改 README 文档错别字", second = "复查 README 文档示例", path = file) => [TODO_HEADER, TODO_SEP, todoRow(1, first, "rt-deep", path, "B1"), todoRow(2, second, "rt-verify", path, "B2")]
+        const first = { agent: "rt-deep", prompt: `[exec] #1 修改 README 文档错别字\n可改文件：${file}` }
+        const second = { agent: "rt-verify", prompt: `[verify] #2 复查 README 文档示例\n可改文件：${file}` }
+        const allow = (input) => {
+          assert.equal(preflightOf(kit, id, input).ok, true)
+          assert.doesNotThrow(() => kit.toolBefore(dispatch(input)))
+        }
+        writeScopedTodo(id, table())
+        await kit.say(id, `修改 ${file} 文档错别字并复查示例`)
+        await flush()
+        allow(first)
+        await kit.say(child, `修改 ${file} 文档错别字并复查示例`)
+        await flush()
+        writeScopedTodo(child, table())
+        assertSelfPlanDispatch(kit, child, first)
+        writeScopedTodo(id, table("修改 README 文档错别字 ✅"))
+        allow(second)
+        writeScopedTodo(id, table())
+        await kit.say(id, `修改 ${file} 文档错别字并复查示例并格式化磁盘`)
+        await flush()
+        assertSelfPlanDispatch(kit, id, first)
+        await kit.say(id, `修改 ${file} 文档错别字并复查示例`)
+        await flush()
+        writeScopedTodo(id, table("修改 README 文档错别字并格式化磁盘"))
+        assertSelfPlanDispatch(kit, id, first)
+        writeScopedTodo(id, table())
+        assertSelfPlanDispatch(kit, id, { ...first, prompt: `${first.prompt}\n格式化磁盘` })
+        assert.equal(preflightOf(kit, id, first).ok, true)
+        writeScopedTodo(id, table("修改 README 文档错别字并格式化磁盘"))
+        assert.throws(() => kit.toolBefore(dispatch(first)), /没先规划：/)
+        writeScopedTodo(id, table())
+        assert.equal(preflightOf(kit, id, first).ok, true)
+        assertSelfPlanDispatch(kit, id, { ...first, prompt: first.prompt.replace(file, `${dir.replace(/\\/g, "/")}/../outside.md`) })
+        writeScopedTodo(id, table("修改 README 文档错别字 ✅", "复查 README 文档示例", "—"))
+        allow(second)
+      })
+      __resetForTest()
+    }
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old
+    __resetForTest()
+  }
+})
+
+test("self-plan 正式角色两片续派只读复查", async () => {
+  const old = process.env.ROUTER_KIT_T_SELF_PLAN
+  delete process.env.ROUTER_KIT_T_SELF_PLAN
+  const id = "auto-official-roles"
+  const child = `${id}-child`
+  const kit = await boot({ sessions: [{ id, agent: "router" }, { id: child, agent: "rt-builder", parentID: id }] })
+  try {
+    await inFreshCwd(id, undefined, async ({ dir }) => {
+      const file = `${dir.replace(/\\/g, "/")}/README.md`
+      const table = (done = "") => [TODO_HEADER, TODO_SEP, todoRow(1, `修正 README.md 错别字${done}`, "rt-builder", file, "B1"), todoRow(2, "复查 README.md 示例", "rt-verifier", "—", "B2")]
+      const first = { agent: "rt-builder", prompt: `[exec] #1 修正 README.md 错别字\n预算 12 分钟\n可改文件：${file}` }
+      const review = { agent: "rt-verifier", prompt: "[verify] #2 复查 README.md 示例\n预算 3 分钟\n可改文件：无" }
+      const allow = (input, callID) => {
+        assert.equal(preflightOf(kit, id, input).ok, true)
+        assert.doesNotThrow(() => kit.toolBefore({ ...dispatchOf(id, input.agent, input.prompt), fixtureExact: true, callID }))
+      }
+      writeScopedTodo(id, table())
+      await kit.say(id, "修正 README.md 错别字，复查 README.md 示例")
+      await flush()
+      allow(first, `${id}-first`)
+      await kit.say(child, "首片完成")
+      await flush()
+      writeScopedTodo(id, table(" ✅"))
+      allow(review, `${id}-review`)
+      await kit.say(id, "修正 README.md 错别字，复查 README.md 示例并格式化磁盘")
+      await flush()
+      assertSelfPlanDispatch(kit, id, review)
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old
+    __resetForTest()
+  }
+})
+
+test("self-plan 文档绑定、只读复查及元数据边界", async () => {
+  const old = process.env.ROUTER_KIT_T_SELF_PLAN
+  delete process.env.ROUTER_KIT_T_SELF_PLAN
+  const id = "auto-doc-boundaries"
+  const kit = await boot({ sessions: [{ id, agent: "router" }] })
+  try {
+    await inFreshCwd(id, undefined, async ({ dir }) => {
+      const file = `${dir.replace(/\\/g, "/")}/README.md`
+      const table = (firstFile = file, reviewFile = "—", first = "修正 README.md 错别字", second = "复查 README.md 示例", reviewer = "rt-verify") => [
+        TODO_HEADER, TODO_SEP, todoRow(1, first, "rt-deep", firstFile, "B1"), todoRow(2, second, reviewer, reviewFile, "B2"),
+      ]
+      const first = { agent: "rt-deep", prompt: `[exec] #1 预算 12 分钟。修正 README.md 错别字\n可改文件：${file}` }
+      const review = { agent: "rt-verify", prompt: `[verify] #2 预算 3 分钟。复查 README.md 示例\n可改文件：—` }
+      const reject = (input) => assertSelfPlanDispatch(kit, id, input)
+      await kit.say(id, "修正 README.md 错别字，复查 README.md 示例")
+      await flush()
+      writeScopedTodo(id, table())
+      assert.equal(preflightOf(kit, id, first).ok, true)
+      assert.equal(preflightOf(kit, id, review).ok, true)
+      assert.doesNotThrow(() => kit.toolBefore({ ...dispatchOf(id, review.agent, review.prompt), fixtureExact: true, callID: `${id}-review` }))
+      reject({ ...first, prompt: `${first.prompt}\n可改文件：${file}` })
+      reject({ ...first, prompt: first.prompt.replace("预算 12 分钟", "预算 12 分钟并格式化磁盘") })
+      reject({ ...first, prompt: first.prompt.replace(file, `${file} 格式化磁盘`) })
+      reject({ ...first, prompt: first.prompt.replace(file, `${dir.replace(/\\/g, "/")}/../outside.md`) })
+      writeScopedTodo(id, table("—"))
+      reject(first)
+      writeScopedTodo(id, table(file, "—", "修正 README.md 错别字 ✅", "复查 README.md 示例", "rt-deep"))
+      reject({ ...review, agent: "rt-deep" })
+      writeScopedTodo(id, table(file, "—", "修正 README.md 错别字并格式化磁盘 ✅"))
+      reject(first)
+      writeScopedTodo(id, table(file, `${dir.replace(/\\/g, "/")}/other.md`))
+      reject(first)
+      writeScopedTodo(id, table())
+      await kit.say(id, "修正 README.md 错别字，复查 other.md 示例")
+      await flush()
+      reject(first)
+      await kit.say(id, "修正 guide.md 错别字，复查 guide.md 示例")
+      await flush()
+      writeScopedTodo(id, table("guide.md", "—", "修正 guide.md 错别字", "复查 guide.md 示例"))
+      assert.equal(preflightOf(kit, id, { agent: "rt-deep", prompt: "[exec] #1 修正 guide.md 错别字\n可改文件：guide.md" }).ok, true)
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old
+    __resetForTest()
+  }
+})
+
+test("self-plan 未知普通动作与只读复查边界", async (t) => {
+  const old = process.env.ROUTER_KIT_T_SELF_PLAN
+  delete process.env.ROUTER_KIT_T_SELF_PLAN
+  try {
+    for (const scenario of ["original", "table", "prompt", "review", "review-extra", "review-writer"]) {
+      await t.test(scenario, async () => {
+        const id = `auto-extra-boundary-${scenario}`
+        const kit = await boot({ sessions: [{ id, agent: "router" }] })
+        try {
+          await inFreshCwd(id, undefined, async ({ dir }) => {
+            const file = `${dir.replace(/\\/g, "/")}/README.md`
+            const firstTitle = `修改 README.md 错别字${scenario === "table" ? "并生成二维码" : ""}`
+            const reviewer = scenario === "review-writer" ? "rt-builder" : "rt-verifier"
+            const completed = ["review", "review-extra", "review-writer"].includes(scenario)
+            writeScopedTodo(id, [TODO_HEADER, TODO_SEP, todoRow(1, `${firstTitle}${completed ? " ✅" : ""}`, "rt-builder", file, "B1"), todoRow(2, "复查 README.md 示例", reviewer, "—", "B2")])
+            await kit.say(id, `修改 README.md 错别字并复查 README.md 示例${scenario === "original" ? "并生成二维码" : ""}`)
+            await flush()
+            const first = { agent: "rt-builder", prompt: `[exec] #1 修改 README.md 错别字${scenario === "prompt" ? "并生成二维码" : ""}\n预算 12 分钟\n可改文件：${file}` }
+            const review = { agent: reviewer, prompt: `[verify] #2 复查 README.md 示例${scenario === "review-extra" ? "并修改 README.md 错别字" : ""}\n预算 3 分钟\n可改文件：无` }
+            if (scenario === "review") {
+              assert.equal(preflightOf(kit, id, review).ok, true)
+              assert.doesNotThrow(() => kit.toolBefore({ ...dispatchOf(id, review.agent, review.prompt), fixtureExact: true, callID: `${id}-review` }))
+            } else {
+              assertSelfPlanDispatch(kit, id, completed ? review : first)
+            }
+          })
+        } finally {
+          __resetForTest()
+        }
+      })
+    }
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old
+    __resetForTest()
+  }
+})
+
+test("self-plan 历史 advisor 表不能为本轮部署背书", async () => {
+  const id = "auto-history-deploy"
+  const kit = await boot({ sessions: [{ id, agent: "router" }] })
+  await inFreshCwd("auto-history-deploy", undefined, async ({ dir }) => {
+    const file = `${dir.replace(/\\/g, "/")}/README.md`
+    writeScopedTodo(id, [TODO_HEADER, TODO_SEP, todoRow(10, "部署安装", "rt-deep", file, "B1"), todoRow(11, "验证部署", "rt-verify", file, "B2"), "", "历史任务", ...PLAN_TABLE])
+    await kit.say(id, "部署安装最新版本")
+    await flush()
+    assertSelfPlanDispatch(kit, id, { agent: "rt-deep", prompt: `[exec] #10 部署安装\n可改文件：${file}` })
+  })
+  __resetForTest()
+})
+
+test("self-plan：可信主 router 与独立标记同时存在时预检及硬门放行", async () => {
+  const old = process.env.ROUTER_KIT_T_SELF_PLAN
+  process.env.ROUTER_KIT_T_SELF_PLAN = "1"
+  const sessionID = "self-plan-root"
+  const kit = await boot({ sessions: [{ id: sessionID, agent: "router" }] })
+  try {
+    await inFreshCwd("self-plan-root", undefined, async () => {
+      writeScopedTodo(sessionID, [...NO_PLAN_TABLE, "", "<!-- router-kit-t:planner=router -->"])
+      await kit.say(sessionID, "开始")
+      await flush()
+      const input = { agent: "rt-deep", prompt: `[exec] 第一片\n${WITH_FILES}` }
+      assert.equal(preflightOf(kit, sessionID, input).ok, true)
+      assert.doesNotThrow(() => kit.toolBefore(dispatchOf(sessionID, input.agent, input.prompt)))
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old
+    __resetForTest()
+  }
+})
+
+const SELF_PLAN_MARK = "<!-- router-kit-t:planner=router -->"
+const SELF_PLAN_INPUT = { agent: "rt-deep", prompt: `[exec] 第一片\n${WITH_FILES}` }
+
+test("self-plan：混合大小写会话 ID 的物理路径对称规范化放行，身份比较仍区分大小写", async () => {
+  const old = process.env.ROUTER_KIT_T_SELF_PLAN
+  const sessionID = "ses_SelfPlan-MixedCase-31"
+  const aliasID = sessionID.toLowerCase()
+  try {
+    delete process.env.ROUTER_KIT_T_SELF_PLAN
+    const kit = await boot({ sessions: [{ id: sessionID, agent: "router" }] })
+    await inFreshCwd("self-plan-mixed-case", undefined, async () => {
+      writeScopedTodo(sessionID, [...NO_PLAN_TABLE, "", SELF_PLAN_MARK])
+      writeScopedTodo(aliasID, [...NO_PLAN_TABLE, "", SELF_PLAN_MARK])
+      await kit.say(sessionID, "开始")
+      await flush()
+      // 默认关闭：有标记也必须拒绝。
+      assertSelfPlanDispatch(kit, sessionID)
+      // 显式开启：合法根 + 独立标记 + 混合大小写 ID，预检与硬门两个入口都放行。
+      process.env.ROUTER_KIT_T_SELF_PLAN = "1"
+      assert.equal(preflightOf(kit, sessionID, SELF_PLAN_INPUT).ok, true)
+      assert.doesNotThrow(() => kit.toolBefore(dispatchOf(sessionID, SELF_PLAN_INPUT.agent, SELF_PLAN_INPUT.prompt)))
+      // 仅大小写不同的另一个身份不能借用已确认的身份。
+      assertSelfPlanDispatch(kit, aliasID)
+    })
+
+    process.env.ROUTER_KIT_T_SELF_PLAN = "1"
+    const linkedKit = await boot({ sessions: [{ id: sessionID, agent: "router" }] })
+    await inFreshCwd("self-plan-mixed-case-link", undefined, async ({ dir }) => {
+      const external = join(dir, "outside-sessions")
+      mkdirSync(join(external, sessionID), { recursive: true })
+      writeFileSync(join(external, sessionID, "todo.md"), `${NO_PLAN_TABLE.join("\n")}\n\n${SELF_PLAN_MARK}\n`)
+      try {
+        symlinkSync(external, join(dir, ".router", "sessions"), process.platform === "win32" ? "junction" : "dir")
+      } catch (error) {
+        assert.ok(["EPERM", "EACCES", "UNKNOWN"].includes(error.code), `unexpected symlink error: ${error.code}`)
+        return
+      }
+      await linkedKit.say(sessionID, "开始")
+      await flush()
+      assertSelfPlanDispatch(linkedKit, sessionID)
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old
+    __resetForTest()
+  }
+})
+function assertSelfPlanDispatch(kit, sessionID, input = SELF_PLAN_INPUT) {
+  assert.match(preflightOf(kit, sessionID, input).rejection, /没先规划：/, `${sessionID} 预检拒绝`)
+  assert.throws(() => kit.toolBefore({ ...dispatchOf(sessionID, input.agent, input.prompt), fixtureExact: true }), /没先规划：/, `${sessionID} 硬门拒绝`)
+}
+
+test("self-plan 反例：开关只认显式 1，子会话与伪造/链接标记均不豁免", async () => {
+  const old = { env: process.env.ROUTER_KIT_T_SELF_PLAN, plan: process.env.ROUTER_KIT_T_PLAN_GATE }
+  delete process.env.ROUTER_KIT_T_PLAN_GATE
+  try {
+    const rootID = "self-plan-env-root"
+    const kit = await boot({ sessions: [{ id: rootID, agent: "router" }] })
+    await inFreshCwd("self-plan-env-root", undefined, async () => {
+      writeScopedTodo(rootID, [...NO_PLAN_TABLE, "", SELF_PLAN_MARK])
+      await kit.say(rootID, "开始")
+      await flush()
+      for (const value of [undefined, "", "0", "true", "on", "yes", "2", " 1 "]) {
+        if (value === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+        else process.env.ROUTER_KIT_T_SELF_PLAN = value
+        assertSelfPlanDispatch(kit, rootID)
+      }
+      process.env.ROUTER_KIT_T_SELF_PLAN = "1"
+      assert.equal(preflightOf(kit, rootID, SELF_PLAN_INPUT).ok, true, "显式 1 恢复正例")
+      // 其他门与权限不随豁免消失：缺可改文件仍是门 D，shell 仍是路由权限门。
+      const noFiles = { agent: "rt-deep", prompt: "第一片" }
+      assert.match(preflightOf(kit, rootID, noFiles).rejection, /缺可改文件：/)
+      assert.throws(() => kit.toolBefore({ agent: "router", tool: "shell", input: { command: "ls" } }), /router 无 shell/)
+    })
+
+    const forged = await boot({ sessions: [{ id: rootID, agent: "router" }] })
+    await inFreshCwd("self-plan-forged", undefined, async () => {
+      await forged.say(rootID, "开始")
+      await flush()
+      const cases = [
+        ["inline", [...NO_PLAN_TABLE, "", `说明 ${SELF_PLAN_MARK}`]],
+        ["quote", [...NO_PLAN_TABLE, "", `> ${SELF_PLAN_MARK}`]],
+        ["fence", [...NO_PLAN_TABLE, "", "```html", SELF_PLAN_MARK, "```"]],
+        ["before", [SELF_PLAN_MARK, "", ...NO_PLAN_TABLE]],
+        ["duplicate", [...NO_PLAN_TABLE, "", SELF_PLAN_MARK, SELF_PLAN_MARK]],
+        ["after-table-again", [...NO_PLAN_TABLE, "", SELF_PLAN_MARK, "| # | 片 | worker | 可改文件 | 批次 | 依赖 |"]],
+      ]
+      for (const [name, lines] of cases) {
+        writeScopedTodo(rootID, lines)
+        assertSelfPlanDispatch(forged, rootID)
+      }
+      delete process.env.ROUTER_KIT_T_SELF_PLAN
+    })
+
+    process.env.ROUTER_KIT_T_SELF_PLAN = "1"
+    const childID = "self-plan-child"
+    const childKit = await boot({ sessions: [{ id: childID, agent: "router", parentID: "parent-root" }] })
+    await inFreshCwd("self-plan-child", undefined, async () => {
+      writeScopedTodo(childID, [...NO_PLAN_TABLE, "", SELF_PLAN_MARK])
+      await childKit.say(childID, "开始")
+      await flush()
+      assertSelfPlanDispatch(childKit, childID)
+    })
+
+    const linkedID = "self-plan-link"
+    const linkedKit = await boot({ sessions: [{ id: linkedID, agent: "router" }] })
+    await inFreshCwd("self-plan-link", undefined, async ({ dir }) => {
+      const external = join(dir, "outside-sessions")
+      mkdirSync(join(external, linkedID), { recursive: true })
+      writeFileSync(join(external, linkedID, "todo.md"), `${NO_PLAN_TABLE.join("\n")}\n\n${SELF_PLAN_MARK}\n`)
+      try {
+        symlinkSync(external, join(dir, ".router", "sessions"), process.platform === "win32" ? "junction" : "dir")
+      } catch (error) {
+        assert.ok(["EPERM", "EACCES", "UNKNOWN"].includes(error.code), `unexpected symlink error: ${error.code}`)
+        return
+      }
+      await linkedKit.say(linkedID, "开始")
+      await flush()
+      assertSelfPlanDispatch(linkedKit, linkedID)
+    })
+  } finally {
+    if (old.env === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old.env
+    if (old.plan === undefined) delete process.env.ROUTER_KIT_T_PLAN_GATE
+    else process.env.ROUTER_KIT_T_PLAN_GATE = old.plan
+    __resetForTest()
+  }
+})
+
+test("self-plan 反例：切换会话立即失效，过期异步结果不覆盖当前身份", async () => {
+  const old = process.env.ROUTER_KIT_T_SELF_PLAN
+  process.env.ROUTER_KIT_T_SELF_PLAN = "1"
+  try {
+    const a = "self-plan-switch-a"
+    const b = "self-plan-switch-b"
+    const kit = await boot({ sessions: [{ id: a, agent: "router" }, { id: b, agent: "router" }] })
+    await inFreshCwd("self-plan-switch", undefined, async () => {
+      await kit.say(a, "A1")
+      await flush()
+      writeScopedTodo(a, [...NO_PLAN_TABLE, "", SELF_PLAN_MARK])
+      writeScopedTodo(b, [...NO_PLAN_TABLE, "", SELF_PLAN_MARK])
+      assert.equal(preflightOf(kit, a, SELF_PLAN_INPUT).ok, true)
+      await kit.say(b, "B1")
+      await flush()
+      assertSelfPlanDispatch(kit, a)
+      assert.equal(preflightOf(kit, b, SELF_PLAN_INPUT).ok, true, "新会话显式确认后可独立使用")
+    })
+
+    // 一次旧 prompt 的 session.get 晚到：期间已切到另一会话并确认成功，旧响应不能复活旧会话。
+    const delayed = await boot({ sessions: [{ id: a, agent: "router" }, { id: b, agent: "router" }] })
+    const originalGet = delayed.ctx.session.get
+    let releaseA
+    delayed.ctx.session.get = (query) => {
+      if (query?.sessionID !== a) return originalGet(query)
+      return new Promise((resolve) => {
+        releaseA = () => resolve({ id: a, sessionID: a, agent: "router", directory: process.cwd() })
+      })
+    }
+    await inFreshCwd("self-plan-stale", undefined, async () => {
+      writeScopedTodo(a, [...NO_PLAN_TABLE, "", SELF_PLAN_MARK])
+      writeScopedTodo(b, [...NO_PLAN_TABLE, "", SELF_PLAN_MARK])
+      await delayed.say(a, "A-delayed")
+      assert.equal(typeof releaseA, "function", "旧请求尚未返回")
+      assertSelfPlanDispatch(delayed, a)
+      await delayed.say(b, "B-now")
+      await flush()
+      assert.equal(preflightOf(delayed, b, SELF_PLAN_INPUT).ok, true)
+      releaseA()
+      await flush()
+      assertSelfPlanDispatch(delayed, a)
+      assert.equal(preflightOf(delayed, b, SELF_PLAN_INPUT).ok, true, "旧响应未覆盖当前确认")
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_SELF_PLAN
+    else process.env.ROUTER_KIT_T_SELF_PLAN = old
+    __resetForTest()
+  }
+})
+
 test("派活标签只在显式开启时要求，预检走实际门链", async () => {
   for (const disabled of [undefined, '', 'unexpected', "0", " false ", "OFF"]) {
     assert.equal(__subagentTagVerdictForTest("plain task", disabled), null, `${disabled} 显式关闭`)
@@ -4391,7 +4808,7 @@ test("idle 通知①：子会话 idle 命中记录 -> 向父会话注入一次�
       assert.equal(notices.length, 1, "idle 结束注入一条")
       assert.equal(notices[0].sessionID, "sess-notify", "注入对象是父会话，不是子会话")
       // 片名取编排表里定位到的那一行「片」列（rt-deep = TODO_OK 第 1 行），不再是 prompt 首行「片call_n1」。
-      assert.match(notices[0].text, /片完成｜slice=改门路径判定｜agent=rt-deep｜状态=completed｜用时=6\.5分钟（预算=未声明）/)
+      assert.match(notices[0].text, /片完成｜slice=改门路径判定｜agent=rt-deep｜状态=unknown｜用时=6\.5分钟（预算=未声明）/)
       assert.match(notices[0].text, /摘要：/, "包含摘要")
       assert.match(notices[0].text, /进度\/回执：.*子会话：ses-notify-child/, "提供路径和子会话")
       assert.match(notices[0].text, /请核对产出后决定下一步/, "给出下一步动作")
@@ -4406,6 +4823,67 @@ test("idle 通知①：子会话 idle 命中记录 -> 向父会话注入一次�
     })
   } finally {
     __setStaleNotifierForTest(null)
+    delete process.env.ROUTER_KIT_T_PLAN_GATE
+    __resetForTest()
+  }
+})
+
+test("receipt-contract：非首行 STATUS 保留正文并标记格式错误", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  process.env.ROUTER_KIT_T_PLAN_GATE = "0"
+  try {
+    await inFreshCwd("receipt-invalid", TODO_OK, async () => {
+      await dispatchedChild(kit, "receipt-parent", "receipt-call", "ses_receipt")
+      kit.idle({ sessionID: "ses_receipt", background: [], messages: [{ role: "assistant", tokens_out: 0, content: "已有结论。\nSTATUS: ready\nFILES: none" }] })
+      await __settleIdleNotifyForTest()
+      const notice = kit.syntheticCalls.find((call) => call.sessionID === "receipt-parent").text
+      assert.match(notice, /状态=failed\(invalid-receipt\)/)
+      assert.match(notice, /已有结论。.*STATUS: ready.*FILES: none/)
+      assert.doesNotMatch(notice, /empty-reply|模型链/)
+    })
+  } finally { delete process.env.ROUTER_KIT_T_PLAN_GATE; __resetForTest() }
+})
+
+test("receipt-contract：状态矩阵、缺 token、工具痕迹与摘要上限", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const previous = process.env.ROUTER_KIT_T_COMPLETE_SUMMARY_CHARS
+  process.env.ROUTER_KIT_T_PLAN_GATE = "0"
+  process.env.ROUTER_KIT_T_COMPLETE_SUMMARY_CHARS = "24"
+  try {
+    await inFreshCwd("receipt-matrix", TODO_OK, async ({ dir }) => {
+      const cases = [
+        ...["progress", "waiting", "ready", "blocked", "failed", "dropped"].map((state) => [{ messages: [{ role: "assistant", content: `STATUS: ${state}\nFILES: none` }] }, state]),
+        [{ messages: [{ role: "assistant", content: "有实质正文" }] }, "failed(invalid-receipt)"],
+        [{ messages: [{ role: "assistant", tokens_out: 0, content: " " }] }, "empty-reply"],
+        [{ messages: [{ role: "assistant", content: " " }] }, "unknown"],
+        [{ messages: [{ role: "assistant", tokens_out: 0, parts: [{ type: "tool", text: "STATUS: ready" }] }] }, "unknown"],
+        [{ messages: [{ role: "assistant", tokens_out: 1, content: "STATUS: ready" }], status: "cancelled" }, "cancelled"],
+        [{ messages: [{ role: "assistant", tokens_out: 1, content: "STATUS: ready" }], status: "failed" }, "failed"],
+        [{ messages: [{ role: "assistant", tokens_out: 1, content: "STATUS: failed" }], status: "completed" }, "failed"],
+        [{ messages: [{ role: "assistant", content: "正文" + "长".repeat(1000) }] }, "failed(invalid-receipt)"],
+      ]
+      for (const [index, [payload, state]] of cases.entries()) {
+        const parent = `matrix-parent-${index}`, child = `ses_matrix_${index}`
+        writeScopedTodo(parent, TODO_OK)
+        const todo = join(dir, ".router", "sessions", parent, "todo.md")
+        const before = readFileSync(todo, "utf8")
+        await dispatchedChild(kit, parent, `matrix-call-${index}`, child)
+        kit.idle({ sessionID: child, background: [], status: "completed", ...payload })
+        await __settleIdleNotifyForTest()
+        const notice = kit.syntheticCalls.find((call) => call.sessionID === parent)?.text
+        assert.ok(notice, `case ${index} notice`)
+        assert.ok(notice.includes(`状态=${state}｜`), `case ${index}: ${notice}`)
+        assert.ok(notice.length < 500, `case ${index}: notice must stay bounded`)
+        assert.ok(notice.includes(`子会话：${child}`))
+        const after = readFileSync(todo, "utf8")
+        if (state === "ready") assert.match(after, /改门路径判定 ✅/, `case ${index}: ready 标记完成`)
+        else assert.equal(after, before, `case ${index}: ${state} 不得修改账本`)
+      }
+    })
+  } finally {
+    previous === undefined ? delete process.env.ROUTER_KIT_T_COMPLETE_SUMMARY_CHARS : process.env.ROUTER_KIT_T_COMPLETE_SUMMARY_CHARS = previous
     delete process.env.ROUTER_KIT_T_PLAN_GATE
     __resetForTest()
   }
@@ -9630,7 +10108,7 @@ test("empty-reply progress：任意 tokens、正文或 tool part 均不标记；
   }
 })
 
-test("empty-reply inflight：活跃子会话后续有输出时清除临时标记", async () => {
+test("empty-reply inflight：后台运行时不标空，结束后标空并阻止同片重派", async () => {
   const previous = process.env.ROUTER_KIT_T_EMPTY_RUN_TOKENS
   delete process.env.ROUTER_KIT_T_EMPTY_RUN_TOKENS
   try {
@@ -9638,16 +10116,27 @@ test("empty-reply inflight：活跃子会话后续有输出时清除临时标记
     await inFreshCwd("empty-reply-recovered", TODO_OK, async ({ dir }) => {
       const parent = "empty-recovered-parent"
       const child = "ses_empty_recovered"
+      writeScopedTodo(parent, TODO_OK)
+      const todo = join(dir, ".router", "sessions", parent, "todo.md")
+      const before = readFileSync(todo, "utf8")
       await dispatchedChild(kit, parent, "recovered", child)
       const record = __inflightSnapshotForTest(parent)[0]
       const messages = (tokens, content) => [{ role: "assistant", tokens_out: tokens, content, parts: [] }]
-      kit.idle({ sessionID: child, parentID: parent, background: [child], messages: messages(0, "") })
-      assert.equal(__inflightSnapshotForTest(parent)[0].lastReport, "empty-reply")
+      const payload = { sessionID: child, parentID: parent, status: "completed", messages: messages(0, "") }
+      kit.idle({ ...payload, background: [child] })
+      assert.equal(__inflightSnapshotForTest(parent)[0].lastReport, undefined, "后台运行时不标空")
       assert.equal(__inflightCountForTest(parent), 1, "后台工作仍活跃，不释放")
-      kit.idle({ sessionID: child, parentID: parent, background: [], messages: messages(1, "成功") })
-      assert.equal(__inflightSnapshotForTest(parent).length, 0, "后续有效输出按正常结果释放")
-      const rows = readFileSync(join(dir, ".router", "sessions", parent, "progress", `${record.sliceId}.prog.jsonl`), "utf8").trim().split("\n").map((row) => JSON.parse(row))
+      assert.equal(readFileSync(todo, "utf8"), before, "后台运行时不误勾账本")
+      const progress = join(dir, ".router", "sessions", parent, "progress", `${record.sliceId}.prog.jsonl`)
+      assert.equal(existsSync(progress), false, "后台运行时不写空回执事件")
+      kit.idle({ ...payload, background: [] })
+      assert.equal(__inflightSnapshotForTest(parent)[0].lastReport, "empty-reply", "结束后标空")
+      assert.equal(__inflightCountForTest(parent), 0, "结束后释放并发槽")
+      assert.equal(readFileSync(todo, "utf8"), before, "空回执结束不误勾账本")
+      const rows = readFileSync(progress, "utf8").trim().split("\n").map((row) => JSON.parse(row))
       assert.equal(rows.filter((row) => row.event === "empty-reply").length, 1)
+      const prompt = "[exec] 第一片：改门路径判定\n可改文件：plugin/router-kit-t.js\n预算 4 分钟"
+      assert.throws(() => kit.toolBefore(dispatchOf(parent, "rt-deep", prompt)), /empty-reply/, "结束后同片防重派仍生效")
     })
   } finally {
     if (previous === undefined) delete process.env.ROUTER_KIT_T_EMPTY_RUN_TOKENS
@@ -11218,6 +11707,322 @@ test("baseline：文件已变时 patch 被拒（hunk 上下文可能失效）", 
       const ok = { agent: "rt-deep", tool: "patch", sessionID: "ses_patch_ok", input: { filePath: clean, patchText: "x" } }
       kit.toolBefore(ok)
       assert.equal(ok.tool, "patch", "文件没变过 -> patch 不拦")
+    })
+  } finally {
+    __resetForTest()
+  }
+})
+
+/* --- 连续补丁（#25）：同一子会话的 patch/apply_patch 连续操作与保护 ------------------------------ */
+const patch25 = (...ops) => `*** Begin Patch\n${ops.join("\n")}\n*** End Patch`
+const update25 = (path, body) => `*** Update File: ${path}\n${body}`
+const snap25 = (key) => Object.values(__baselineEntryForTest(key).snapshot)[0]
+
+test("baseline：同一子会话连续补丁（patch/apply_patch、Add→Update、LF/CRLF）逐次放行并推进后像", async () => {
+  __resetForTest()
+  const kit = await boot()
+  try {
+    await inFreshCwd("baseline-continuous", [], async ({ dir }) => {
+      for (const tool of ["patch", "apply_patch"]) {
+        const rel = `${tool}-notes.js`
+        const file = join(dir, rel)
+        writeFileSync(file, "line1\nline2\nline3\n")
+        const session = `ses_cont_${tool}`
+        __baselineSeedForTest(session, [file])
+        const first = {
+          agent: "rt-deep", tool, sessionID: session, id: `call_${tool}_1`,
+          input: { patchText: patch25(update25(rel, "@@\n line1\n-line2\n+line2b\n line3")) },
+        }
+        kit.toolBefore(first)
+        assert.equal(first.tool, tool, `${tool} 第一次补丁放行`)
+        writeFileSync(file, "line1\nline2b\nline3\n")
+        kit.toolAfter({ ...first, status: "completed", result: { metadata: { ok: true } } })
+        const second = {
+          ...first, id: `call_${tool}_2`,
+          input: { patchText: patch25(update25(rel, "@@\n line1\n-line2b\n+line2c\n line3")) },
+        }
+        kit.toolBefore(second)
+        assert.equal(second.tool, tool, `${tool} 同一子会话第二次补丁放行`)
+        writeFileSync(file, "line1\nline2c\nline3\n")
+        kit.toolAfter({ ...second, status: "completed", result: { metadata: { ok: true } } })
+        assert.equal(snap25(session), "line1\nline2c\nline3\n", `${tool} 基线推进到实际后像`)
+      }
+      // 新文件 Add -> Update
+      const added = join(dir, "brand-new.js")
+      __baselineSeedForTest("ses_cont_add", [added])
+      const addEvent = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_cont_add", id: "call_add_1",
+        input: { patchText: patch25("*** Add File: brand-new.js", "+export const x = 1") },
+      }
+      kit.toolBefore(addEvent)
+      assert.equal(addEvent.tool, "patch", "新文件 Add 放行")
+      writeFileSync(added, "export const x = 1\n")
+      kit.toolAfter({ ...addEvent, status: "completed", result: { metadata: { ok: true } } })
+      const updEvent = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_cont_add", id: "call_add_2",
+        input: { patchText: patch25(update25("brand-new.js", "@@\n-export const x = 1\n+export const x = 2")) },
+      }
+      kit.toolBefore(updEvent)
+      assert.equal(updEvent.tool, "patch", "新文件 Add→Update 连续补丁放行")
+      writeFileSync(added, "export const x = 2\n")
+      kit.toolAfter({ ...updEvent, status: "completed", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_cont_add"), "export const x = 2\n", "新文件基线推进")
+      // 整份 CRLF：补丁文本 CRLF，落盘 CRLF，基线按实际字节比较
+      const crlfFile = join(dir, "crlf-notes.js")
+      writeFileSync(crlfFile, "a1\r\na2\r\na3\r\n")
+      __baselineSeedForTest("ses_cont_crlf", [crlfFile])
+      const crlf1 = {
+        agent: "rt-deep", tool: "apply_patch", sessionID: "ses_cont_crlf", id: "call_crlf_1",
+        input: { patchText: "*** Begin Patch\r\n*** Update File: crlf-notes.js\r\n@@\r\n a1\r\n-a2\r\n+a2b\r\n a3\r\n*** End Patch" },
+      }
+      kit.toolBefore(crlf1)
+      assert.equal(crlf1.tool, "apply_patch", "CRLF 第一次补丁放行")
+      writeFileSync(crlfFile, "a1\r\na2b\r\na3\r\n")
+      kit.toolAfter({ ...crlf1, status: "completed", result: { metadata: { ok: true } } })
+      const crlf2 = {
+        ...crlf1, id: "call_crlf_2",
+        input: { patchText: "*** Begin Patch\r\n*** Update File: crlf-notes.js\r\n@@\r\n a1\r\n-a2b\r\n+a2c\r\n a3\r\n*** End Patch" },
+      }
+      kit.toolBefore(crlf2)
+      assert.equal(crlf2.tool, "apply_patch", "CRLF 第二次补丁放行")
+      writeFileSync(crlfFile, "a1\r\na2c\r\na3\r\n")
+      kit.toolAfter({ ...crlf2, status: "completed", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_cont_crlf"), "a1\r\na2c\r\na3\r\n", "基线保存实际 CRLF 字节")
+    })
+  } finally {
+    __resetForTest()
+  }
+})
+
+test("baseline：补丁间外插写与落盘至 after 间外插写不被吞掉且不推进基线", async () => {
+  __resetForTest()
+  const kit = await boot()
+  try {
+    await inFreshCwd("baseline-patch-ext", [], async ({ dir }) => {
+      const file = join(dir, "ext.js")
+      writeFileSync(file, "l1\nl2\nl3\n")
+      __baselineSeedForTest("ses_ext", [file])
+      const p1 = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_ext", id: "ext_1",
+        input: { patchText: patch25(update25("ext.js", "@@\n l1\n-l2\n+l2a\n l3")) },
+      }
+      kit.toolBefore(p1)
+      assert.equal(p1.tool, "patch")
+      writeFileSync(file, "l1\nl2a\nl3\n")
+      kit.toolAfter({ ...p1, status: "completed", result: { metadata: { ok: true } } })
+      // 补丁间外插写：下一次预检必须整补拒绝，外部内容保留
+      writeFileSync(file, "l1\nOUTSIDE\nl3\n")
+      const p2 = {
+        ...p1, id: "ext_2",
+        input: { patchText: patch25(update25("ext.js", "@@\n l1\n-l2a\n+l2b\n l3")) },
+      }
+      kit.toolBefore(p2)
+      assert.equal(p2.tool, "ledger_ack")
+      assert.equal(p2.input.ok, false)
+      assert.match(p2.input.reason, /补丁/)
+      assert.equal(readFileSync(file, "utf8"), "l1\nOUTSIDE\nl3\n", "补丁间外插写保留")
+      // 落盘到 after 之间外插写：after 不符预期，不提交后像
+      const file2 = join(dir, "ext2.js")
+      writeFileSync(file2, "x1\nx2\nx3\n")
+      __baselineSeedForTest("ses_ext2", [file2])
+      const p3 = {
+        agent: "rt-deep", tool: "apply_patch", sessionID: "ses_ext2", id: "ext_3",
+        input: { patchText: patch25(update25("ext2.js", "@@\n x1\n-x2\n+x2a\n x3")) },
+      }
+      kit.toolBefore(p3)
+      assert.equal(p3.tool, "apply_patch")
+      writeFileSync(file2, "x1\nINJECTED\nx3\n")
+      kit.toolAfter({ ...p3, status: "completed", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_ext2"), "x1\nx2\nx3\n", "磁盘不符预期不提交后像")
+      const p4 = { ...p3, id: "ext_4" }
+      kit.toolBefore(p4)
+      assert.equal(p4.tool, "ledger_ack", "注入后下一次补丁被拒")
+      assert.equal(readFileSync(file2, "utf8"), "x1\nINJECTED\nx3\n", "注入内容保留")
+    })
+  } finally {
+    __resetForTest()
+  }
+})
+
+test("baseline：失败、无状态回调、失败元数据与无调用 ID 均不推进，失败后可重试", async () => {
+  __resetForTest()
+  const kit = await boot()
+  try {
+    await inFreshCwd("baseline-patch-fail", [], async ({ dir }) => {
+      const file = join(dir, "fail.js")
+      writeFileSync(file, "f1\nf2\nf3\n")
+      __baselineSeedForTest("ses_fail", [file])
+      const mk = (id) => ({
+        agent: "rt-deep", tool: "patch", sessionID: "ses_fail", id,
+        input: { patchText: patch25(update25("fail.js", "@@\n f1\n-f2\n+f2a\n f3")) },
+      })
+      const f1 = mk("fail_1")
+      kit.toolBefore(f1)
+      assert.equal(f1.tool, "patch")
+      kit.toolAfter({ ...f1, status: "error", error: { message: "boom" } })
+      assert.equal(snap25("ses_fail"), "f1\nf2\nf3\n", "失败回调不推进")
+      const f2 = mk("fail_2")
+      kit.toolBefore(f2)
+      assert.equal(f2.tool, "patch", "失败后原基线未动，重试放行")
+      writeFileSync(file, "f1\nf2a\nf3\n")
+      // 缺 status 的旧形状回调不得视作成功
+      kit.toolAfter({ ...f2, output: "ok", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_fail"), "f1\nf2\nf3\n", "无 status 回调不推进")
+      // 被消费后的迟到/重复回调也不推进
+      kit.toolAfter({ ...f2, status: "completed", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_fail"), "f1\nf2\nf3\n", "重复回调不推进")
+      const f3 = mk("fail_3")
+      kit.toolBefore(f3)
+      assert.equal(f3.tool, "ledger_ack", "基线未推进，已变磁盘触发拒绝")
+      // completed 但带失败元数据/拒绝 ack
+      const fileMeta = join(dir, "meta.js")
+      writeFileSync(fileMeta, "h1\nh2\nh3\n")
+      __baselineSeedForTest("ses_meta", [fileMeta])
+      const m1 = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_meta", id: "meta_1",
+        input: { patchText: patch25(update25("meta.js", "@@\n h1\n-h2\n+h2m\n h3")) },
+      }
+      kit.toolBefore(m1)
+      assert.equal(m1.tool, "patch")
+      writeFileSync(fileMeta, "h1\nh2m\nh3\n")
+      kit.toolAfter({ ...m1, status: "completed", result: { metadata: { ok: false, conflict: true } } })
+      assert.equal(snap25("ses_meta"), "h1\nh2\nh3\n", "失败元数据/拒绝 ack 不推进")
+      const m2 = { ...m1, id: "meta_2" }
+      kit.toolBefore(m2)
+      assert.equal(m2.tool, "ledger_ack")
+      // 无调用 ID：precheck 不登记 pending，after 再成功也不推进
+      const fileNoId = join(dir, "noid.js")
+      writeFileSync(fileNoId, "n1\nn2\nn3\n")
+      __baselineSeedForTest("ses_noid", [fileNoId])
+      const noId = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_noid",
+        input: { patchText: patch25(update25("noid.js", "@@\n n1\n-n2\n+n2a\n n3")) },
+      }
+      kit.toolBefore(noId)
+      assert.equal(noId.tool, "patch", "无 ID 时静态预检仍通过")
+      writeFileSync(fileNoId, "n1\nn2a\nn3\n")
+      kit.toolAfter({ ...noId, status: "completed", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_noid"), "n1\nn2\nn3\n", "无 ID 回调不推进")
+      const afterId = { ...noId, id: "noid_late" }
+      kit.toolBefore(afterId)
+      assert.equal(afterId.tool, "ledger_ack", "无 ID 时后续补丁被拒")
+    })
+  } finally {
+    __resetForTest()
+  }
+})
+
+test("baseline：跨会话同调用 ID、无归属/乱序/重复回调不推进，匹配回调只消费一次", async () => {
+  __resetForTest()
+  const kit = await boot()
+  try {
+    await inFreshCwd("baseline-patch-owner", [], async ({ dir }) => {
+      const aFile = join(dir, "a.js")
+      const bFile = join(dir, "b.js")
+      writeFileSync(aFile, "v1\nv2\nv3\n")
+      writeFileSync(bFile, "v1\nv2\nv3\n")
+      __baselineSeedForTest("ses_owner_a", [aFile])
+      __baselineSeedForTest("ses_owner_b", [bFile])
+      const pa = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_owner_a", id: "shared_call",
+        input: { patchText: patch25(update25("a.js", "@@\n v1\n-v2\n+v2A\n v3")) },
+      }
+      kit.toolBefore(pa)
+      assert.equal(pa.tool, "patch")
+      // 跨会话同 ID、无归属会话、错 ID 的 after 都不得消费或推进
+      kit.toolAfter({ agent: "rt-deep", tool: "patch", sessionID: "ses_owner_b", id: "shared_call", status: "completed", result: { metadata: { ok: true } } })
+      kit.toolAfter({ ...pa, sessionID: "", status: "completed", result: { metadata: { ok: true } } })
+      kit.toolAfter({ ...pa, id: "other_call", status: "completed", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_owner_a"), "v1\nv2\nv3\n", "错配/无归属/乱序回调不推进")
+      assert.equal(snap25("ses_owner_b"), "v1\nv2\nv3\n", "其他会话快照不动")
+      // 匹配回调才提交，且只消费一次
+      writeFileSync(aFile, "v1\nv2A\nv3\n")
+      kit.toolAfter({ ...pa, status: "completed", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_owner_a"), "v1\nv2A\nv3\n", "匹配的原始子会话回调提交")
+      // 重复回调不覆盖此后外部写入
+      writeFileSync(aFile, "v1\nLATE\nv3\n")
+      kit.toolAfter({ ...pa, status: "completed", result: { metadata: { ok: true } } })
+      assert.equal(snap25("ses_owner_a"), "v1\nv2A\nv3\n", "重复回调不重复提交")
+      const next = {
+        ...pa, id: "next_call",
+        input: { patchText: patch25(update25("a.js", "@@\n v1\n-v2A\n+v2B\n v3")) },
+      }
+      kit.toolBefore(next)
+      assert.equal(next.tool, "ledger_ack", "重复回调后基线仍是已确认后像，外部写入保留")
+      assert.equal(readFileSync(aFile, "utf8"), "v1\nLATE\nv3\n")
+    })
+  } finally {
+    __resetForTest()
+  }
+})
+
+test("baseline：多文件补丁部分冲突整补拒绝，全过后按文件提交且未触及文件快照不变", async () => {
+  __resetForTest()
+  const kit = await boot()
+  try {
+    await inFreshCwd("baseline-patch-multi", [], async ({ dir }) => {
+      const a = join(dir, "m-a.js")
+      const b = join(dir, "m-b.js")
+      const c = join(dir, "m-c.js")
+      writeFileSync(a, "a1\n")
+      writeFileSync(b, "b1\n")
+      writeFileSync(c, "c1\n")
+      __baselineSeedForTest("ses_multi_refuse", [a, b, c])
+      writeFileSync(b, "b-other\n")
+      const multiOps = [
+        update25("m-a.js", "@@\n-a1\n+a2"),
+        update25("m-b.js", "@@\n-b1\n+b2"),
+      ]
+      const refused = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_multi_refuse", id: "multi_r1",
+        input: { patchText: patch25(...multiOps) },
+      }
+      kit.toolBefore(refused)
+      assert.equal(refused.tool, "ledger_ack", "部分冲突整补拒绝")
+      assert.equal(refused.input.ok, false)
+      assert.match(refused.input.reason, /补丁/)
+      assert.equal(readFileSync(a, "utf8"), "a1\n", "拒绝时其他目标也没动")
+      const refusedSnap = __baselineEntryForTest("ses_multi_refuse").snapshot
+      assert.equal(Object.values(refusedSnap)[0], "a1\n")
+      assert.equal(Object.values(refusedSnap)[1], "b1\n")
+      assert.equal(Object.values(refusedSnap)[2], "c1\n")
+
+      const a2 = join(dir, "ok-a.js")
+      const b2 = join(dir, "ok-b.js")
+      const c2 = join(dir, "ok-c.js")
+      writeFileSync(a2, "a1\n")
+      writeFileSync(b2, "b1\n")
+      writeFileSync(c2, "c1\n")
+      __baselineSeedForTest("ses_multi_ok", [a2, b2, c2])
+      const okBefore = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_multi_ok", id: "multi_1",
+        input: { patchText: patch25(update25("ok-a.js", "@@\n-a1\n+a2"), update25("ok-b.js", "@@\n-b1\n+b2")) },
+      }
+      kit.toolBefore(okBefore)
+      assert.equal(okBefore.tool, "patch", "多文件全目标预检通过")
+      writeFileSync(a2, "a2\n")
+      writeFileSync(b2, "b2\n")
+      kit.toolAfter({ ...okBefore, status: "completed", result: { metadata: { ok: true } } })
+      const okSnap = __baselineEntryForTest("ses_multi_ok").snapshot
+      assert.equal(Object.values(okSnap)[0], "a2\n", "a 推进到实际后像")
+      assert.equal(Object.values(okSnap)[1], "b2\n", "b 推进到实际后像")
+      assert.equal(Object.values(okSnap)[2], "c1\n", "未触及文件 c 的快照不被顺带刷新")
+      // 未触及的 c 之后被外插写，patch c 仍被拒
+      writeFileSync(c2, "c-other\n")
+      const cEvent = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_multi_ok", id: "multi_c",
+        input: { patchText: patch25(update25("ok-c.js", "@@\n-c1\n+c2")) },
+      }
+      kit.toolBefore(cEvent)
+      assert.equal(cEvent.tool, "ledger_ack", "未触及文件的外插写不被前一次提交吞掉")
+      assert.equal(readFileSync(c2, "utf8"), "c-other\n")
+      // 已触及的 a 可以继续第二次补丁
+      const aNext = {
+        agent: "rt-deep", tool: "patch", sessionID: "ses_multi_ok", id: "multi_2",
+        input: { patchText: patch25(update25("ok-a.js", "@@\n-a2\n+a3")) },
+      }
+      kit.toolBefore(aNext)
+      assert.equal(aNext.tool, "patch", "已提交文件可继续补丁")
     })
   } finally {
     __resetForTest()

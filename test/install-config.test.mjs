@@ -56,6 +56,28 @@ function runBin(configDir, name, ...args) {
   })
 }
 
+test('plan-skill：预演、安装、体检、冲突恢复及用户修改保留', () => {
+  const dir = makeConfigDir('plan-skill')
+  const target = join(dir, 'skills', 'router-kit-t-plan', 'SKILL.md')
+  assert.equal(runInstall(dir, ['--dry-run']).status, 0)
+  assert.equal(existsSync(target), false)
+  mkdirSync(dirname(target), { recursive: true })
+  writeFileSync(target, '用户原有技能')
+  assert.equal(runInstall(dir).status, 0)
+  assert.match(readFileSync(target, 'utf8'), /router-kit-t-plan/)
+  assert.equal(runInstall(dir).status, 0)
+  assert.equal(runBin(dir, 'verify').status, 0)
+  rmSync(target)
+  assert.equal(runBin(dir, 'verify').status, 1)
+  assert.equal(runInstall(dir).status, 0)
+  assert.equal(runBin(dir, 'uninstall').status, 0)
+  assert.equal(readFileSync(target, 'utf8'), '用户原有技能')
+  assert.equal(runInstall(dir).status, 0)
+  writeFileSync(target, '安装后用户修改')
+  assert.equal(runBin(dir, 'uninstall').status, 0)
+  assert.equal(readFileSync(target, 'utf8'), '安装后用户修改')
+})
+
 test('UX：体检只认顶层登记，安装与体检识别一致', () => {
   const dir = makeConfigDir('verify')
   assert.equal(runInstall(dir).status, 0)

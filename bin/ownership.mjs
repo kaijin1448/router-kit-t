@@ -12,7 +12,7 @@ export const pluginFiles = [
 ]
 export const docs = ["router", "rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]
   .map((name) => `agents/${name}.md`)
-  .concat("commands/fanout.md")
+  .concat("commands/fanout.md", "skills/router-kit-t-plan/SKILL.md")
 const manifestName = "router-kit-t/.installed.json"
 const owned = [...docs, ...[...pluginFiles, "package.json"].map((name) => `router-kit-t/${name}`)]
 const digest = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex")
@@ -22,7 +22,9 @@ export function ownership(root) {
   const manifest = path.join(root, manifestName)
   const file = (rel) => path.join(root, rel)
   for (const rel of [...owned, manifestName, "router-kit-t/data"]) {
-    for (const p of [path.dirname(file(rel)), file(rel)]) {
+    const parts = rel.split("/")
+    for (let i = 1; i <= parts.length; i++) {
+      const p = file(parts.slice(0, i).join("/"))
       if (fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error(`遇到链接，未操作：${p}`)
     }
   }
