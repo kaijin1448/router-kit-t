@@ -4275,6 +4275,7 @@ const PROXY_EXT = new Set([".md", ".txt", ".json", ".jsonc", ".jsonl", ".csv", "
 const PROXY_MAX_BYTES = 256 * 1024
 /** 哨兵工具真的注册上了才允许改写工具名：改写成一个不存在的工具，等于把调用改成"工具不存在"。 */
 let proxyAckReady = false
+const proxyAckContexts = new WeakSet()
 
 /* ---------------------------------------------------------------------------------------------
  * 并发写同一文件：派活时给声明的文件拍基线快照，worker 写入时比对。
@@ -9384,20 +9385,76 @@ async function registerProxyAckTool(ctx) {
             bytes: { type: "number" },
             note: { type: "string" },
             reason: { type: "string" },
+            rejected: { type: "boolean" },
+            gate: { type: "boolean" },
+            originalTool: { type: "string" },
           },
           additionalProperties: true,
         },
-        execute: async ({ ok, reason, note }) => ({
-          content: ok === true ? (note || '操作已完成') : `未修改文件：${reason || note || '未收到有效回执'}`,
-          metadata: { ok: ok === true },
-        }),
+        execute: async ({ ok, reason, note, rejected, gate, originalTool }) => {
+          // 门拒软落地（方案一）：rejected:true 时把拒绝原因原文交回去，不叠「未修改文件：」也不报成功。
+          if (rejected === true) {
+            return {
+              content: reason || note || '未收到有效回执',
+              metadata: { ok: false, rejected: true, gate: gate === true, originalTool: String(originalTool ?? '') },
+            }
+          }
+          return {
+            content: ok === true ? (note || '操作已完成') : `未修改文件：${reason || note || '未收到有效回执'}`,
+            metadata: { ok: ok === true },
+          }
+        },
       })
+      proxyAckContexts.add(ctx)
       proxyAckReady = true
     })
     log("proxy: ledger_ack tool registered")
   } catch (error) {
     log(`proxy: ledger_ack registration failed (${message(error)})`)
   }
+}
+
+/* --- router 门软拒绝（方案一） ------------------------------------------------------------------
+ * 宿主 execute.before 里 throw 出的普通 Error 被分类成 unknown，桌面端只画一张红卡；而被拦下来的
+ * 调用本来就没碰过文件。于是门拒改写成一次 ledger_ack 回执：宿主按改写后的工具名重查定义，这次
+ * 调用照常成功结束，卡片里就是拒绝原因原文，文件不动；session-status 仍按 gate 记一条 issue。
+ * `ROUTER_KIT_T_SOFT_REJECT=0` 或哨兵工具没注册上时回退到原来的 throw。
+ * 函数声明会提升（在 registerProxyAckTool 之前也能调）；GATE_REJECT_PREFIXES 是模块级 const，
+ * 在模块求值阶段就绪，钩子触发时早已存在。 */
+function gateSoftRejectEnabled(ctx) {
+  return String(process.env.ROUTER_KIT_T_SOFT_REJECT ?? "").trim() !== "0" && !!ctx && proxyAckContexts.has(ctx)
+}
+
+/** wrapRejection 产出的四种前缀：routerGateVerdict 的文本已带其一，不能再叠一层（wrapRejection 对非 subagent 不幂等）。 */
+const GATE_REJECT_PREFIXES = [
+  REJECTION_PREFIX,
+  "未执行命令（门拒绝）：",
+  "未修改文件（门拒绝）：",
+  "未执行（门拒绝）：",
+]
+
+function ensureGatePrefix(text, tool) {
+  const t = typeof text === "string" ? text : String(text ?? "")
+  if (GATE_REJECT_PREFIXES.some((prefix) => t.startsWith(prefix))) return t
+  return wrapRejection(t, tool)
+}
+
+/** 门拒软落地：原始工具名与拒绝原因搬进 ledger_ack 入参（原 input.path / filePath 留作留痕目标）。 */
+function softRejectGate(event, tool, rejection) {
+  const originalTool = String(tool || event.tool || "")
+  const finalText = ensureGatePrefix(rejection, originalTool)
+  const originalPath = event.input?.path ?? event.input?.filePath
+  event.tool = PROXY_ACK_TOOL
+  event.input = {
+    ok: false,
+    rejected: true,
+    gate: true,
+    originalTool,
+    reason: finalText,
+    note: finalText,
+    ...(originalPath ? { path: originalPath } : {}),
+  }
+  return finalText
 }
 
 /** 注册代写钩子。必须排在 registerRouterGate 之前（见上方边界说明）。 */
@@ -9495,12 +9552,26 @@ async function registerRouterGate(ctx) {
         rejection = routerGateVerdict(tool, event, base, locate, allowed)
       } catch (error) {
         if (tool === "shell" || EDIT_TOOLS.has(tool)) {
-          throw new Error("router 档位无法确认：请改用 subagent 派 rt-builder 执行。")
+          const reason = "router 档位无法确认：请改用 subagent 派 rt-builder 执行。"
+          if (gateSoftRejectEnabled(ctx) && event.id) {
+            // fail 必须在改写 event 之前：session-status 从 event.input.path / filePath 取 target。
+            statusByContext.get(ctx)?.fail({ ...event, error: reason }, { gate: true })
+            softRejectGate(event, tool, reason)
+            return
+          }
+          throw new Error(reason)
         }
         warnOnce(`router-gate:${message(error)}`, `router gate: ${message(error)} -- passing the call through`)
         return
       }
       if (rejection) {
+        if (gateSoftRejectEnabled(ctx) && event.id && (tool === "shell" || EDIT_TOOLS.has(tool))) {
+          // fail 必须在改写 event 之前：session-status 从 event.input.path / filePath 取 target。
+          statusByContext.get(ctx)?.fail({ ...event, error: rejection }, { gate: true })
+          const text = softRejectGate(event, tool, rejection)
+          log(`router gate: soft-rejected ${tool} session=${String(event.sessionID ?? "")} -- ${text}`)
+          return
+        }
         statusByContext.get(ctx)?.fail({...event,error:rejection},{gate:true})
         throw new Error(rejection)
       }
@@ -9723,7 +9794,7 @@ async function registerInflightCompletion(ctx) {
           const sessionID = child?.parentSessionID || event.sessionID
           if (event.status === 'error' || event.error || ack?.ok === false) {
             status?.fail({...event,sessionID,originSession:event.sessionID,tool:written?.tool || ack?.originalTool || event.tool,error:ack?.reason || event.error},
-              {written:!!written,conflict:ack?.conflict===true})
+              {written:!!written,conflict:ack?.conflict===true,gate:ack?.gate===true})
           } else if (event.tool === 'patch' || event.tool === 'apply_patch') {
             status?.recover({...event,sessionID,originSession:event.sessionID})
           }

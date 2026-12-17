@@ -330,11 +330,11 @@ async function boot(options = {}) {
       },
       // 编辑器契约按宿主 shim 来：`get(name)` 读注册表里已有的定义（同名 add 覆盖，不查重），
       // 凭这个插件才能包装内置 `subagent`。options.builtinTools 在 setup 之前预置"内置工具"。
-      transform: async (fn) =>
+      ...(options.noToolTransform ? {} : { transform: async (fn) =>
         fn({
           add: (definition) => tools.set(definition.name, definition),
           get: (name) => tools.get(name),
-        }),
+        }) }),
     },
     // 命令注册面（`ctx.command.transform`）：2.4.4 宿主有，缺了 `/restart` 与本片的 `/modelmap`、
     // `/judge` 每次 setup 各写一条"跳过"日志，把后面按字节卡预算的轮转用例顶翻。用例本身不需要
@@ -2505,12 +2505,112 @@ test("router 档位门：新轮、无 tier、跨 session 与旧轮调用均不�
   }
 })
 
+function assertRouterSoftReject(kit, event, reason) {
+  const originalTool = event.tool
+  assert.doesNotThrow(() => kit.toolBefore(event))
+  assert.equal(event.tool, "ledger_ack")
+  assert.equal(event.input.ok, false)
+  assert.equal(event.input.rejected, true)
+  assert.equal(event.input.gate, true)
+  assert.equal(event.input.originalTool, originalTool)
+  assert.match(event.input.reason, reason)
+  const prefix = originalTool === "shell" ? "未执行命令（门拒绝）：" : "未修改文件（门拒绝）："
+  assert.ok(event.input.reason.startsWith(prefix))
+  assert.equal(event.input.reason.split(prefix).length - 1, 1)
+  assert.equal(event.input.note, event.input.reason)
+  return event
+}
+
+test("soft：关闭软拒绝或缺少调用 ID 时 write 与 shell 仍抛原门拒", async () => {
+  const previous = process.env.ROUTER_KIT_T_SOFT_REJECT
+  const oldMode = process.env.ROUTER_KIT_T_EXEC_MODE
+  process.env.ROUTER_KIT_T_EXEC_MODE = "op"
+  try {
+    const kit = await boot()
+    const events = () => [
+      [{ agent: "router", tool: "write", input: { path: "soft-case.js", content: "x" } }, /未修改文件（门拒绝）：.*router 无落盘权限/],
+      [{ agent: "router", tool: "shell", input: { command: "ls > out.txt" } }, /未执行命令（门拒绝）：.*只允许只读/],
+    ]
+    process.env.ROUTER_KIT_T_SOFT_REJECT = "0"
+    for (const [event, reason] of events()) {
+      event.id = "soft-disabled"
+      assert.throws(() => kit.toolBefore(event), reason)
+      assert.notEqual(event.tool, "ledger_ack")
+    }
+    delete process.env.ROUTER_KIT_T_SOFT_REJECT
+    for (const [event, reason] of events()) {
+      assert.throws(() => kit.toolBefore(event), reason)
+      assert.notEqual(event.tool, "ledger_ack")
+    }
+  } finally {
+    if (previous === undefined) delete process.env.ROUTER_KIT_T_SOFT_REJECT
+    else process.env.ROUTER_KIT_T_SOFT_REJECT = previous
+    if (oldMode === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE
+    else process.env.ROUTER_KIT_T_EXEC_MODE = oldMode
+  }
+})
+
+test("soft：其他上下文注册回执后，无 transform 的上下文仍抛原门拒", async () => {
+  const previous = process.env.ROUTER_KIT_T_SOFT_REJECT
+  const oldMode = process.env.ROUTER_KIT_T_EXEC_MODE
+  delete process.env.ROUTER_KIT_T_SOFT_REJECT
+  process.env.ROUTER_KIT_T_EXEC_MODE = "op"
+  try {
+    const kitA = await boot()
+    assert.ok(kitA.tool("ledger_ack"))
+    const kitB = await boot({ noToolTransform: true })
+    for (const [event, reason] of [
+      [{ id: "context-write", agent: "router", tool: "write", input: { path: "soft-case.js", content: "x" } }, /未修改文件（门拒绝）：.*router 无落盘权限/],
+      [{ id: "context-shell", agent: "router", tool: "shell", input: { command: "ls > out.txt" } }, /未执行命令（门拒绝）：.*只允许只读/],
+    ]) {
+      const originalTool = event.tool
+      assert.throws(() => kitB.toolBefore(event), reason)
+      assert.equal(event.tool, originalTool)
+    }
+  } finally {
+    if (previous === undefined) delete process.env.ROUTER_KIT_T_SOFT_REJECT
+    else process.env.ROUTER_KIT_T_SOFT_REJECT = previous
+    if (oldMode === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE
+    else process.env.ROUTER_KIT_T_EXEC_MODE = oldMode
+  }
+})
+
+test("soft：ledger_ack 门拒回执保留原文，旧成功与失败回执不变", async () => {
+  const kit = await boot()
+  const ack = kit.tool("ledger_ack")
+  const rejected = await ack.execute({ ok: true, reason: "x", rejected: true, gate: true, originalTool: "write" }, {})
+  assert.equal(rejected.content, "x")
+  assert.deepEqual(rejected.metadata, { ok: false, rejected: true, gate: true, originalTool: "write" })
+  const success = await ack.execute({ ok: true }, {})
+  assert.equal(success.content, "操作已完成")
+  assert.equal(success.metadata.ok, true)
+  const failure = await ack.execute({ ok: false, reason: "x" }, {})
+  assert.equal(failure.content, "未修改文件：x")
+  assert.equal(failure.metadata.ok, false)
+})
+
+test("soft：已带门拒前缀的 write 拒绝只保留一层，subagent 拒派仍抛错", async () => {
+  const oldMode = process.env.ROUTER_KIT_T_EXEC_MODE
+  process.env.ROUTER_KIT_T_EXEC_MODE = "op"
+  try {
+    const kit = await boot()
+    assertRouterSoftReject(kit, { id: "soft-prefixed", agent: "router", tool: "write", input: { path: "soft-case.js", content: "x" } }, /router 无落盘权限/)
+    const event = { id: "soft-subagent", agent: "router", tool: "subagent", input: { agent: "general", prompt: "x" } }
+    assert.throws(() => kit.toolBefore(event), /未派活（门拒绝，任务未开始）：.*subagent 只允许 rt-/)
+    assert.equal(event.tool, "subagent")
+  } finally {
+    if (oldMode === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE
+    else process.env.ROUTER_KIT_T_EXEC_MODE = oldMode
+  }
+})
+
 test("router op 权限：只读 shell 与会话账本写放行，越界/危险变更拒绝；tier 可回退", async () => {
   const oldMode = process.env.ROUTER_KIT_T_EXEC_MODE
   process.env.ROUTER_KIT_T_EXEC_MODE = "op"
   try {
     const kit = await boot()
     const call = (tool, input) => kit.toolBefore({ agent: "router", tool, input })
+    const reject = (tool, input, reason) => assertRouterSoftReject(kit, { id: `op-${tool}`, sessionID: "op-reject", agent: "router", tool, input }, reason)
     assert.doesNotThrow(() => call("shell", { command: "git status --short" }))
     for (const command of ["cd plugin && find .", "ls | grep router", "grep -rn router plugin | head", "pwd ; ls"]) {
       assert.doesNotThrow(() => call("shell", { command }), `${command}: 只读命令链放行`)
@@ -2520,8 +2620,8 @@ test("router op 权限：只读 shell 与会话账本写放行，越界/危险�
       "ls 'unterminated", "ls &&", "&& ls", "ls || cat", "cd plugin; ls", "ls && cd plugin", "/bin/sh -c id",
       "rm file", "mv a b", "cp a b", "mkdir x", "touch x", "sed -i s/a/b/ x", "tee out.txt",
       "find . -delete", "find . -exec cat {} \\;", "git status && ls", "python -c pass",
-    ]) assert.throws(() => call("shell", { command }), /只允许只读/, `${command}: 命令链拒绝`)
-    assert.throws(() => call("shell", { command: "git clean -fd" }), /只允许只读/)
+    ]) reject("shell", { command }, /只允许只读/)
+    reject("shell", { command: "git clean -fd" }, /只允许只读/)
     await kit.say("op-low-write", TASK_LOW)
     await kit.resolve(event("op-low-write", MODEL(ALL)))
     assert.throws(
@@ -2531,12 +2631,13 @@ test("router op 权限：只读 shell 与会话账本写放行，越界/危险�
     )
     await inFreshCwd("router-op-write", undefined, async ({ dir }) => {
       const opKit = await boot({ directory: dir })
-      const write = (path) => opKit.toolBefore({ agent: "router", tool: "write", input: { path, content: "x" } })
-      assert.throws(() => write("fresh-note.js"), /router 无落盘权限/)
-      assert.throws(() => write("agents/new.js"), /router 无落盘权限/)
-      assert.throws(() => write("fresh.js"), /router 无落盘权限/)
+      const write = (path) => assertRouterSoftReject(opKit, { id: `write-${path}`, sessionID: "op-ledger", agent: "router", tool: "write", input: { path, content: "x" } }, /router 无落盘权限/)
+      write("fresh-note.js")
+      write("agents/new.js")
+      write("fresh.js")
       writeFileSync(join(dir, "already.js"), "old")
-      assert.throws(() => write("already.js"), /router 无落盘权限/)
+      write("already.js")
+      assert.equal(readFileSync(join(dir, "already.js"), "utf8"), "old")
       mkdirSync(join(dir, ".router", "sessions", "op-ledger"), { recursive: true })
       writeFileSync(join(dir, ".router", "sessions", "op-ledger", "todo.md"), "| 1 | row |\n")
       const ledgerDir = join(dir, ".router", "sessions", "op-ledger")
@@ -2626,7 +2727,9 @@ test("router 只读白名单：新增只读工具与 git -C 前缀放行，sed �
         "git log --oneline | head -20",
         "echo hi > out.txt",
         "cat a.txt > b.txt",
-      ]) assert.throws(() => call(command), /只允许只读/, `${command}: 命令链拒绝`)
+      ]) assertRouterSoftReject(kit, { id: `readonly-${command}`, sessionID: "readonly", agent: "router", tool: "shell", input: { command } }, /只允许只读/)
+      assert.equal(readFileSync(join(dir, "b.txt"), "utf8"), "b\n")
+      assert.equal(existsSync(join(dir, "out.txt")), false)
     })
   } finally {
     if (oldMode === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE

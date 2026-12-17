@@ -207,6 +207,7 @@ storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并
 - 管四类：写盘（edit/write/patch）、shell、websearch、subagent。`webfetch` 不在这道门里（直接放行）。
 - `browser` 不在其列：它不是独立工具，是 Code Mode 的命名空间，这个钩子看不到，仍由 front-matter 的 `deny` 保留。
 - 事后拦截，不杜绝越权调用本身：模型仍会先发出那次调用，钩子才把它打回；省掉的是那句 `Permission denied`。
+- **软拒绝（默认开）**：仅 router 的 `shell` 和写盘工具（`edit` / `write` / `patch`）被这道门拦下时，改写成 `ledger_ack` 回执：`{ ok:false, rejected:true, gate:true, originalTool, reason, note }`，`content` 是拒绝原因原文（`未修改文件（门拒绝）：…` / `未执行命令（门拒绝）：…`），文件不动、命令不执行；`execute.after` 仍按 `gate:true` 记录 gate 类 issue。`ROUTER_KIT_T_SOFT_REJECT=0`、当前上下文未注册 `ledger_ack`（例如没有 `ctx.tool.transform`）或事件缺少 `id` 时，回退原来的 `throw`。拒绝文案只保留一层前缀。subagent 拒派走独立的同名重包装通路；websearch 和 worker 根账本拦截也不走此软拒绝。
 - 与判定无关：关掉路由判定，这道门照旧注册并裁决；`ROUTER_KIT_T_GATE=0` 才是整门关闭。
 
 **账本按会话隔离**：router 使用 `write/edit` 操作 `.router/todo.md` 或 `.router/plan.md` 别名，插件重定向到 `.router/sessions/<会话ID>/`。补丁按实际路径校验。worker 不要写根账本。查找产出可从会话详情复制账本路径。
@@ -241,7 +242,7 @@ git status|diff|log|show|rev-parse|describe|branch|tag|ls-files|blame|shortlog|c
 
 **门拒文案前缀**：所有门拒文案统一加「未派活（门拒绝，任务未开始）：」，用来区分"派活被拦"与"任务失败"；前缀幂等。
 
-**派活前辅助校验（`router_preflight`）**：`router` 调 `subagent` 前可以先调一个同名工具，拿 `{ok, rejection, gate}`；`ok=false` 时它改在普通回复里把 `rejection` 原文说给用户。它与钩子共用同一个裁决函数，同一输入下文案逐字相同；但钩子仍是最终硬门，router 跳过 preflight、或 preflight 之后状态又变了，仍会被拒，那一次尝试仍会出现一张失败卡。
+**派活前辅助校验（`router_preflight`）**：`router` 调 `subagent` 前可以先调一个同名工具，拿 `{ok, rejection, gate}`；`ok=false` 时它改在普通回复里把 `rejection` 原文说给用户。它与硬门共用同一个裁决函数，同一输入下文案逐字相同；router 跳过 preflight、或 preflight 之后状态又变了，硬门仍会拒派，拒绝文案走 subagent 自身的包装通路，与软拒绝开关无关。
 
 | 环境变量 | 默认 | 作用 |
 | --- | --- | --- |
@@ -250,6 +251,7 @@ git status|diff|log|show|rev-parse|describe|branch|tag|ls-files|blame|shortlog|c
 | `ROUTER_KIT_T_REQUIRE_TAG` | 关 | 显式设为 `1`、`true` 或 `on` 才要求 `[exec]`、`[verify]` 或 `[plan]` 前缀 |
 | `ROUTER_KIT_T_LEDGER_GUARD` | 开（`0` 关） | 账本破坏性写入保护 |
 | `ROUTER_KIT_T_PREFLIGHT` | 开（`0` 关） | 只关掉辅助工具 `router_preflight`，硬门不受影响 |
+| `ROUTER_KIT_T_SOFT_REJECT` | 开（`0` 关） | 仅 router 的 `shell` 和 `edit` / `write` / `patch` 门拒改写为 `ledger_ack` 回执；`0`、当前上下文未注册回执或事件缺少 `id` 时回退 `throw`；subagent 拒派走独立通路 |
 | `ROUTER_KIT_T_MAX_PARALLEL` | `4` | 在飞 worker 上限，见上文三级读取 |
 | `ROUTER_KIT_T_STALE_MS` | `900000`（15 分钟） | 单条在飞派活超过这个时长只告警一次，不打断 |
 
@@ -395,6 +397,7 @@ node --test --test-name-pattern="catalog 永不 resolve" test/router-kit-t.test.
 | `ROUTER_KIT_T_GATE` | 开 | `0` 关整道权限门，只留派活留痕与在飞计数 |
 | `ROUTER_KIT_T_GATE_MODE` | 取设置页 | `observe` / `enforce`，覆盖设置页的「判定门」 |
 | `ROUTER_KIT_T_SUBAGENT_WRAP` | 开 | `0` 不做 `subagent` 包装：门拒绝直接抛出，UI 上是一张失败卡 |
+| `ROUTER_KIT_T_SOFT_REJECT` | 开 | 仅 router 的 `shell` 和 `edit` / `write` / `patch` 门拒软落地；`0`、当前上下文未注册 `ledger_ack` 或事件缺少 `id` 时回退 `throw`；subagent 拒派不受此开关影响 |
 | `ROUTER_KIT_T_PROBE` / `_PROBE_FILE` | 无 / `%TEMP%\router-kit-t.probe` | 强制指定一档（环境变量优先于探针文件） |
 | `ROUTER_KIT_T_HOLD_MS` | `600000` | anti-drop 窗口，`0` 关闭 |
 | `ROUTER_KIT_T_CATALOG_TIMEOUT_MS` | `1500` | 首次读模型/供应商清单的超时，超时改按盘上声明路由 |

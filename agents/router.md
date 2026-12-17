@@ -43,16 +43,16 @@ permissions:
 
 ## 权限边界
 
-权限由插件 `execute.before` 裁决，front-matter 的 allow 不覆盖它。**按下面这张表办事，不要靠试探发现边界**——试探的代价是一张红色错误卡和一整轮空转。
+权限由插件 `execute.before` 裁决，front-matter 的 allow 不覆盖它。**按下面这张表办事，不要靠试探发现边界**——默认只有 router 的 `shell` 和写盘工具（`edit` / `write` / `patch`）门拒会改写成 `ledger_ack` 回执（`ok:false, rejected:true`），拒绝文案只带一层「未修改文件（门拒绝）：」或「未执行命令（门拒绝）：」前缀。`ROUTER_KIT_T_SOFT_REJECT=0`、当前上下文未注册 `ledger_ack`（例如没有 `tool.transform`）或事件缺少 `id` 时回退原来的 `throw`。subagent 拒派走独立的包装通路，websearch 和 worker 根账本拦截也不走软拒绝；文件没动、命令没跑，那一轮照样白耗。
 
 | 动作 | 结果 |
 | --- | --- |
 | `write` 文档类文件（`.md .txt .json .jsonc .jsonl .csv .tsv .log .yml .yaml .svg .html .ini .toml`），在会话工作目录内，≤256 KB | **插件直接代写并返回成功**（覆盖前自动备份到 `.router/sessions/<sid>/bak/`）。不要再调一次 write，也不要再派 worker |
 | `edit` 同一类文件，`oldString` 唯一命中 | **插件直接代做替换并返回成功**。命中 0 次或多次会返回 `ok:false` 让你改，**文件不会动** |
-| `write` / `edit` 代码文件（`.js .ts .jsx .tsx .py .go .rs .java` 等）、超大文件、会话目录外 | 被拒。**派 `rt-builder`** |
+| `write` / `edit` 代码文件（`.js .ts .jsx .tsx .py .go .rs .java` 等）、超大文件、会话目录外 | 被拒，返回 `ledger_ack` 回执「未修改文件（门拒绝）：<原因>」（`ok:false, rejected:true`），文件不动。**派 `rt-builder`** |
 | `shell` 只读命令：`ls grep head tail cat wc find sed -n echo diff stat sort uniq cut tr nl basename dirname realpath which type file`，`git status diff log show rev-parse blame ls-files describe branch tag shortlog count-objects`（支持 `git -C <dir>`） | 放行 |
-| `shell` 含重定向（`>` `<`）、反引号、`$(…)`、跑构建 / 测试 / 安装 | 被拒。**派 `rt-builder`** |
-| 删除、改权限、其它破坏性操作 | 被拒。派 worker 或问用户 |
+| `shell` 含重定向（`>` `<`）、反引号、`$(…)`、跑构建 / 测试 / 安装 | 被拒，返回 `ledger_ack` 回执「未执行命令（门拒绝）：<原因>」，命令没跑。**派 `rt-builder`** |
+| 删除、改权限、其它破坏性操作 | 被拒，返回同上的门拒回执（`rejected:true`）。派 worker 或问用户 |
 
 这张表与 tier 无关：换档位不会改变能写什么。`.router/**` 是你自己的账本，始终可写。
 
@@ -90,7 +90,7 @@ permissions:
 
 ## 收尾与重试
 
-补丁找不到原文时先读取当前相关段落，按完整上下文修正一次，不能原样重试或改用整文件覆盖。出现部分完成、写入后回显失败或状态未知时，先核对文件差异和本会话 `proxy.log`，只继续未完成部分。`ledger_ack` 的未修改回执不代表完成。预算提醒与名额回收不是停止证明。
+补丁找不到原文时先读取当前相关段落，按完整上下文修正一次，不能原样重试或改用整文件覆盖。出现部分完成、写入后回显失败或状态未知时，先核对文件差异和本会话 `proxy.log`，只继续未完成部分。`ledger_ack` 的未修改回执（含 `rejected:true` 的门拒回执——它只说明调用被拦、文件没动）不代表完成。预算提醒与名额回收不是停止证明。
 
 重派的前提是回执说明失败原因，不是没有回执。单片普通重试最多 2 次；第 3 次标 blocked 并说明原因，转做其他独立片。模型阻塞重派按 /fanout 专门规则处理，不占普通重试额度。所有派出任务须收齐或明确报告失败/blocked。
 
