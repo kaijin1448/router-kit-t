@@ -35,7 +35,7 @@ cd router-kit-t
 node ./bin/install.mjs
 ```
 
-不需要 `npm install`：`bin/` 下的脚本只用 Node 内置模块，设置页的构建产物 `plugin/gui-experimental.cjs` 已经随仓库提供。
+不需要 `npm install`：`bin/` 下的脚本只用 Node 内置模块，设置页使用随仓库提供的 Psychoscript 插件 `plugin/gui/plugin.toml` 与 `init.js`。
 
 安装器做四件事，重复执行只逐文件覆盖、不删文件、不动已有数据：
 
@@ -432,7 +432,7 @@ plugin/router-kit-t.js       插件本体（判定 + 权限门 + 命令 + 日志
 plugin/rpc.js                设置页与插件进程之间的 RPC 契约
 plugin/config-storage.js     配置存储（只读 ctx.storage 的 settings.v1 / models.v1）
 plugin/diagnostics.js        诊断记录
-plugin/gui-experimental.cjs  设置页前端（构建产物，随包提交）
+plugin/gui/plugin.toml、init.js  设置页与会话入口（Psychoscript）
 agents/*.md                 5 个 agent：router / rt-advisor / rt-scout / rt-builder / rt-verifier
 commands/fanout.md          /fanout（/modelmap 与 /judge 由插件注册，没有 md）
 test/                       测试（随仓库提交，不发进 npm 包）

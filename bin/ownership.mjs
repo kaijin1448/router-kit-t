@@ -9,6 +9,8 @@ export const pluginFiles = [
   "diagnostics.js",
   "session-status.js",
   "gui-experimental.cjs",
+  "gui/plugin.toml",
+  "gui/init.js",
 ]
 export const docs = ["router", "rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]
   .map((name) => `agents/${name}.md`)

@@ -350,7 +350,7 @@ function writeTargetPackageJson(dstDir) {
     exports: {
       ".": "./router-kit-t.js",
       "./rpc": "./rpc.js",
-      "./gui-experimental": "./gui-experimental.cjs",
+      "./gui-experimental": "./gui/plugin.toml",
     },
     peerDependencies: rootPkg.peerDependencies ?? { "@opencode/plugin": "*" },
   }

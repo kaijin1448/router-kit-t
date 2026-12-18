@@ -5589,6 +5589,11 @@ test("/restart 脚本：纯 ASCII 逐字节 + 两段式含 --worker", () => {
   assert.ok(script.includes("process.execPath"), "worker 由 node 自身拉起，不经过 cmd/start")
   assert.ok(script.includes("taskkill"), "硬杀进程那步在脚本里")
   assert.ok(script.includes("rkt-restart"), "日志落到 %TEMP%\\rkt-restart")
+  assert.ok(script.includes('join(LOCALAPPDATA, "Programs", "ai.opencode.desktop", "opencode-desktop.exe")'))
+  assert.ok(script.includes('join(LOCALAPPDATA, "Programs", "ai.opencode.desktop", "opencode-cli.exe")'))
+  assert.ok(script.includes("^(opencode-desktop|OpenCode)$"), "兼容新旧桌面进程名")
+  assert.ok(script.includes('["opencode-cli.exe", "opencode-desktop.exe", "OpenCode.exe"]'), "先停止 CLI，再停止新旧桌面进程")
+  assert.ok(script.includes('"ai.opencode.desktop", "OpenCode.exe"'), "保留旧桌面路径")
   // 仓库根 restart-oc.mjs 已删除（脚本只由 buildRestartScript() 生成、落盘到 %TEMP%），
   // 原来的"内嵌副本与仓库根逐字节相同"这条漂移闸没有比对对象了。
 })

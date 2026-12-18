@@ -125,7 +125,7 @@ test("干净目标：复制插件与 agents/commands，配置登记 \"./router-k
   assert.equal(res.status, 0, res.stderr || res.stdout)
 
   // 插件文件：与包内 plugin/ 同名同内容
-  for (const name of ["router-kit-t.js", "rpc.js", "config-storage.js", "diagnostics.js", "gui-experimental.cjs"]) {
+  for (const name of ["router-kit-t.js", "rpc.js", "config-storage.js", "diagnostics.js", "gui-experimental.cjs", "gui/plugin.toml", "gui/init.js"]) {
     const installed = join(pkgTarget, name)
     assert.ok(existsSync(installed), `${name} 未复制到 ${pkgTarget}`)
     assert.equal(
@@ -143,7 +143,7 @@ test("干净目标：复制插件与 agents/commands，配置登记 \"./router-k
   assert.deepEqual(targetPkg.exports, {
     ".": "./router-kit-t.js",
     "./rpc": "./rpc.js",
-    "./gui-experimental": "./gui-experimental.cjs",
+    "./gui-experimental": "./gui/plugin.toml",
   })
 
   // agents / commands：源目录里的每一个 *.md 都在
