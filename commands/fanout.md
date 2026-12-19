@@ -67,7 +67,8 @@ description: 把一批互不冲突的任务并行派给多个 rt-* subagent，�
 - 改账本时，oldString 取目标整行及其前后各一行，共三行作上下文；必须从 read 结果逐字复制，并去掉行号前缀。只改状态列时，oldString 用不含 ✅ 的原文，newString 再加 ✅。一条 edit 只改一处，不跨不连续片段。
 
 - 要求 worker 先核验绝对根。仅给仓库名时先 glob/ls 定位。首读报 `folder does not exist` 或 `nearest folder`，即按根错停止同根逐文件尝试。根失败回执写 `BLOCKERS: 根不存在 <path>`（可附推测 cwd）；`FILES` 只列本次实际修改的文件，未修改写 `none`。
-- 执行片的 progress 首跑不存在属正常：第一次用 write 建文件，内容就写已完成的那几行；之后每一步用 write 整体覆盖写回（read 一次拿旧文、拼上新行、整体 write）。不要用 edit 给 progress 挂锚行：锚行差一个字就匹配失败，newString 写漏还会把上一行吃掉且不报错。File not found 只是首跑信号，不要改读同目录其他片的 progress；只读片豁免写 progress。
+- 无明确先决障碍时执行工先核根；禁止额外模型请求不限制已授权的本地工具。非空 blocked 回执照报，记录已尝试动作和原始错误；未尝试则指出缺失工具、输入或具体限制及未验证项，不虚构工具调用或模型故障。
+- 执行片的 progress 首跑不存在属正常：第一次优先用工具表里可用的 write 建文件，内容就写已完成的那几行；之后每一步读旧文、拼上新行、整体覆盖写回。没有 write 时用 patch 的 `*** Add File` 新建、`*** Update File` 更新，或用 edit 完成整体更新；不要追加。不要用 edit 给 progress 挂锚行：锚行差一个字就匹配失败，newString 写漏还会把上一行吃掉且不报错。File not found 只是首跑信号，不要改读同目录其他片的 progress；只读片豁免写 progress。
 - 执行片预计超过 5 分钟，每完成一步更新 `.router/sessions/<本会话id>/progress/<片号>.progress`；预算 ≤5 分钟不写 progress。只读片豁免写 progress。续派/重派必须写明绝对根；模型阻塞的原样重派例外，保留原 prompt。
 - 带图任务派 builder 前查 `/modelmap` 的 `rt-builder` 绑定：为空、`inherit` 或非视觉模型时不派，告知用户先改绑。prompt 明确「看不到图就 blocked，不要猜」。
 - 常规任务不点名技能。只有跨角色临时借用才写「技能：先加载 <id>；改完再跑 <id2>」，最多两个，且必须来自可见技能清单。技能说明做法，不授予许可。

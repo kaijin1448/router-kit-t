@@ -7446,9 +7446,10 @@ function completeNoticeText(record, state, outcome, mono = monoNow()) {
     content.length > max ? `${content.slice(0, max)}…（截断）` : content || "（未取得 assistant 输出）"
   const budget = record?.budgetMin == null || record.budgetMin === "" ? "未声明" : String(record.budgetMin)
   const path = record?.progressPath || record?.progressFile || `.router/sessions/${record?.parentSessionID || "(空)"}/progress/${record?.sliceId || record?.childSessionID || "(空)"}.prog.jsonl`
-  return `[router-kit-t] ${state === "empty-reply" ? "片空回执" : "片完成"}｜slice=${record?.slice || record?.agent || "(空)"}｜agent=${record?.agent || "(空)"}｜状态=${state}｜用时=${(inflightBudgetAgeMs(record, mono) / 60000).toFixed(1)}分钟（预算=${budget}）\n` +
+  return `[router-kit-t] ${state === "empty-reply" ? "片空回执" : state === "blocked" ? "片阻塞" : "片完成"}｜slice=${record?.slice || record?.agent || "(空)"}｜agent=${record?.agent || "(空)"}｜状态=${state}｜用时=${(inflightBudgetAgeMs(record, mono) / 60000).toFixed(1)}分钟（预算=${budget}）\n` +
     `摘要：${summary}\n` +
     (state === "empty-reply" ? `${EMPTY_REPLY_WARNING}\n` : "") +
+    (state === "blocked" && outcome?.hasToolCall === false ? "当前上下文未见工具调用，请核对 BLOCKERS\n" : "") +
     `进度/回执：${path}；子会话：${record?.childSessionID || "(空)"}\n` +
     (record?.notifiedStale ? "此前已提示超时，现确认结束。\n" : "") +
     "请核对产出后决定下一步；本片已结束，勿重复派发。"
@@ -8887,8 +8888,14 @@ function routerGateVerdict(tool, event, base, locate, allowed = false) {
 }
 
 /** 门本体（越界写 / 账本作用域 / 账本破坏性写 / shell / websearch / subagent 门链）：条件一字未改。 */
+function routerExecMode() {
+  return String(process.env.ROUTER_KIT_T_EXEC_MODE ?? "inherit").trim().toLowerCase()
+}
+
 function routerGateChain(tool, event, base, locate, allowed = false) {
-  const execMode = String(process.env.ROUTER_KIT_T_EXEC_MODE ?? "op").trim().toLowerCase()
+  if (tool === "subagent") return dispatchVerdict(event, base, locate)
+  const execMode = routerExecMode()
+  if (execMode !== "op" && execMode !== "tier") return null
   if (execMode !== "tier" && tool === "shell") {
     return routerExecVerdict(tool, event, base)
   }
@@ -9538,6 +9545,7 @@ async function registerRouterGate(ctx) {
         if (tool === "subagent") trackInflight(event, null, ctx)
         return
       }
+      if (tool !== "subagent" && !["op", "tier"].includes(routerExecMode())) return
       let rejection = null
       let locate = null
       try {

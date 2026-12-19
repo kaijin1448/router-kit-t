@@ -2419,6 +2419,37 @@ test("routerExecutionPermission：按 session + 当前 turn + 原始 judge tier 
   assert.equal(routerExecutionPermission("ses_a", 3, 3, decision("ses_a", 3, "low")), true, "tier=low 即使 applied=medium 仍按裁决档")
 })
 
+test("router 默认继承工具权限，同时保留派活门", async () => {
+  const previous = process.env.ROUTER_KIT_T_EXEC_MODE
+  const previousGate = process.env.ROUTER_KIT_T_GATE
+  delete process.env.ROUTER_KIT_T_EXEC_MODE
+  delete process.env.ROUTER_KIT_T_GATE
+  try {
+    __resetForTest()
+    const kit = await boot()
+    for (const [tool, input] of [
+      ["shell", { command: "ssh host uptime > x" }],
+      ["write", { path: "outside.js", content: "x" }],
+      ["edit", { path: "/outside/code.js", oldString: "a", newString: "b" }],
+      ["patch", { patchText: `*** Begin Patch
+*** Delete File: /outside/code.js
+*** End Patch` }],
+      ["websearch", { query: "example" }],
+    ]) {
+      const event = { id: "inherit-test", agent: "router", sessionID: "inherit-test", tool, input }
+      const before = structuredClone(event)
+      assert.doesNotThrow(() => kit.toolBefore(event), tool)
+      assert.deepEqual(event, before, `${tool} 不被改写`)
+    }
+    assert.throws(() => kit.toolBefore({ agent: "router", sessionID: "inherit-test", tool: "subagent", input: { agent: "general" } }), /只允许 rt-\*/)
+  } finally {
+    if (previous === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE
+    else process.env.ROUTER_KIT_T_EXEC_MODE = previous
+    if (previousGate === undefined) delete process.env.ROUTER_KIT_T_GATE
+    else process.env.ROUTER_KIT_T_GATE = previousGate
+  }
+})
+
 test("router 档位门：low/medium 放权，high/xhigh/max 拒绝 shell 与账本外写，账本内保护仍在", async () => {
   const previousExecMode = process.env.ROUTER_KIT_T_EXEC_MODE
   process.env.ROUTER_KIT_T_EXEC_MODE = "tier"
@@ -4990,6 +5021,45 @@ test("receipt-contract：状态矩阵、缺 token、工具痕迹与摘要上限"
     delete process.env.ROUTER_KIT_T_PLAN_GATE
     __resetForTest()
   }
+})
+
+test("receipt-contract：blocked 通知区分工具痕迹且不勾账", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  process.env.ROUTER_KIT_T_PLAN_GATE = "0"
+  try {
+    await inFreshCwd("receipt-blocked", TODO_OK, async ({ dir }) => {
+      for (const hasTool of [true, false]) {
+        const parent = `blocked-parent-${hasTool}`, child = `ses_blocked_${hasTool}`
+        writeScopedTodo(parent, TODO_OK)
+        const todo = join(dir, ".router", "sessions", parent, "todo.md")
+        const before = readFileSync(todo, "utf8")
+        await dispatchedChild(kit, parent, `blocked-call-${hasTool}`, child)
+        const content = "STATUS: blocked\nFILES: none\nBLOCKERS: 缺少输入"
+        const messages = [{ role: "assistant", content, ...(hasTool ? { parts: [{ type: "tool", name: "read" }] } : {}) }]
+        const event = { sessionID: child, background: [], status: "succeeded", messages }
+        kit.idle(event)
+        await __settleIdleNotifyForTest()
+        kit.idle(event)
+        await __settleIdleNotifyForTest()
+        const notices = kit.syntheticCalls.filter((call) => call.sessionID === parent)
+        assert.equal(notices.length, 1)
+        assert.match(notices[0].text, /片阻塞｜.*状态=blocked/)
+        assert.match(notices[0].text, /STATUS: blocked FILES: none BLOCKERS: 缺少输入/)
+        assert.doesNotMatch(notices[0].text, /empty-reply|空回执|模型链/)
+        if (hasTool) assert.doesNotMatch(notices[0].text, /当前上下文未见工具调用/)
+        else assert.match(notices[0].text, /当前上下文未见工具调用，请核对 BLOCKERS/)
+        assert.equal(readFileSync(todo, "utf8"), before)
+      }
+      await dispatchedChild(kit, "missing-context-parent", "missing-context-call", "ses_missing_context")
+      kit.idle({ sessionID: "ses_missing_context", background: [], status: "succeeded", contextAttempted: true })
+      await __settleIdleNotifyForTest()
+      const missing = kit.syntheticCalls.filter((call) => call.sessionID === "missing-context-parent")
+      assert.equal(missing.length, 1)
+      assert.match(missing[0].text, /状态=unknown/)
+      assert.doesNotMatch(missing[0].text, /当前上下文未见工具调用|empty-reply|模型链/)
+    })
+  } finally { delete process.env.ROUTER_KIT_T_PLAN_GATE; __resetForTest() }
 })
 
 test("完成通知：摘要截断、resume、空回执合并及关闭开关", async () => {

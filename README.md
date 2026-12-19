@@ -202,7 +202,7 @@ storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并
 
 这节解决：router 能做什么、不能做什么由谁裁决，以及被拦时看到什么。
 
-`agents/router.md` 保留 front-matter 权限，插件注册工具调用前钩子进行额外裁决。宿主权限仍独立适用。四条边界：
+默认 `inherit` 模式下，router 的 shell、write/edit/patch 和 websearch 由宿主及 front-matter 裁决。编排派活门和 worker 根账本守卫继续生效。显式设置 `ROUTER_KIT_T_EXEC_MODE=op` 或 `tier` 启用旧权限门；以下权限限制及软拒绝仅适用于旧模式：
 
 - 管四类：写盘（edit/write/patch）、shell、websearch、subagent。`webfetch` 不在这道门里（直接放行）。
 - `browser` 不在其列：它不是独立工具，是 Code Mode 的命名空间，这个钩子看不到，仍由 front-matter 的 `deny` 保留。
@@ -210,13 +210,13 @@ storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并
 - **软拒绝（默认开）**：仅 router 的 `shell` 和写盘工具（`edit` / `write` / `patch`）被这道门拦下时，改写成 `ledger_ack` 回执：`{ ok:false, rejected:true, gate:true, originalTool, reason, note }`，`content` 是拒绝原因原文（`未修改文件（门拒绝）：…` / `未执行命令（门拒绝）：…`），文件不动、命令不执行；`execute.after` 仍按 `gate:true` 记录 gate 类 issue。`ROUTER_KIT_T_SOFT_REJECT=0`、当前上下文未注册 `ledger_ack`（例如没有 `ctx.tool.transform`）或事件缺少 `id` 时，回退原来的 `throw`。拒绝文案只保留一层前缀。subagent 拒派走独立的同名重包装通路；websearch 和 worker 根账本拦截也不走此软拒绝。
 - 与判定无关：关掉路由判定，这道门照旧注册并裁决；`ROUTER_KIT_T_GATE=0` 才是整门关闭。
 
-**账本按会话隔离**：router 使用 `write/edit` 操作 `.router/todo.md` 或 `.router/plan.md` 别名，插件重定向到 `.router/sessions/<会话ID>/`。补丁按实际路径校验。worker 不要写根账本。查找产出可从会话详情复制账本路径。
+**旧模式下账本按会话隔离**：router 使用 `write/edit` 操作 `.router/todo.md` 或 `.router/plan.md` 别名，插件重定向到 `.router/sessions/<会话ID>/`。补丁按实际路径校验。worker 不要写根账本。查找产出可从会话详情复制账本路径。
 
-**写盘面按 realpath 逐段判定**：`edit`/`write`/`patch` 的目标路径先逐段解析（每个存在的路径前缀单独 realpath，缺失的尾巴按字面保留，`..` 作用在解析后的位置上），再与放行面比较。放行面只有两处——`会话目录/.router` 整棵树（会话目录由宿主给，取不到就拒绝改写，不回退 `process.cwd()`），以及 `ROUTER_KIT_T_STATE_FILE` 这个文件本身（解析后精确相等），它所在目录不放行。`.router/../x.md`、`.router/link→别处/x.md` 这类字面像账本、解析后落在别处的路径都会被拒，日志写解析后路径与原因（`reason=越界` / `reason=命中根`）。
+**旧模式的写盘面按 realpath 逐段判定**：`edit`/`write`/`patch` 的目标路径先逐段解析（每个存在的路径前缀单独 realpath，缺失的尾巴按字面保留，`..` 作用在解析后的位置上），再与放行面比较。放行面只有两处——`会话目录/.router` 整棵树（会话目录由宿主给，取不到就拒绝改写，不回退 `process.cwd()`），以及 `ROUTER_KIT_T_STATE_FILE` 这个文件本身（解析后精确相等），它所在目录不放行。`.router/../x.md`、`.router/link→别处/x.md` 这类字面像账本、解析后落在别处的路径都会被拒，日志写解析后路径与原因（`reason=越界` / `reason=命中根`）。
 
-**账本破坏性保护**：`.router/plan.md`、`.router/todo.md` 被整份清空、大幅覆盖（旧 ≥512 字节而新 <20%）、`edit` 删空主体、`patch` 的 `*** Delete File` 一律打回并给改法；首次创建、追加、局部 edit 放行；读盘异常或内容认不出时 fail-open。整份重写前会把旧内容归档到 `.router/archive/`（保留最近 20 份）。逃生开关 `ROUTER_KIT_T_LEDGER_GUARD=0`。
+**旧模式的 router 账本破坏性保护**：`.router/plan.md`、`.router/todo.md` 被整份清空、大幅覆盖（旧 ≥512 字节而新 <20%）、`edit` 删空主体、`patch` 的 `*** Delete File` 一律打回并给改法；首次创建、追加、局部 edit 放行；读盘异常或内容认不出时 fail-open。整份重写前会把旧内容归档到 `.router/archive/`（保留最近 20 份）。逃生开关 `ROUTER_KIT_T_LEDGER_GUARD=0`。
 
-**只读命令白名单**：`shell` 只放行只读命令链，按 `&&` / `;` / `|` 拆开逐段核对：
+**`op` 模式只读命令白名单**：`shell` 只放行只读命令链，按 `&&` / `;` / `|` 拆开逐段核对：
 
 ```text
 ls  grep  head  tail  cat  wc  find  sed  echo  diff  file  stat
@@ -392,8 +392,8 @@ node --test --test-name-pattern="catalog 永不 resolve" test/router-kit-t.test.
 | `ROUTER_KIT_T_DISPATCH_LOG` | `%TEMP%\router-kit-t.dispatch.log` | 派活留痕路径 |
 | `ROUTER_KIT_T_DISPATCH_MAX` | `262144`（256 KB） | 派活留痕上限 |
 | `ROUTER_KIT_T_VARIANTS_FILE` | `<数据目录>/variants.json` | 档位声明人工覆盖 |
-| `ROUTER_KIT_T_STATE_FILE` | `%TEMP%\router-kit-t.state.json` | 会话状态；权限门只放行这个文件本身，不放行它所在目录 |
-| `ROUTER_KIT_T_EXEC_MODE` | `op` | 权限门的执行模式：`op` 走只读命令白名单；`tier` 改按本轮判定档位放开（低档才允许越界写盘与任意 shell），排障用 |
+| `ROUTER_KIT_T_STATE_FILE` | `%TEMP%\router-kit-t.state.json` | 会话状态；旧权限门只放行这个文件本身，不放行它所在目录 |
+| `ROUTER_KIT_T_EXEC_MODE` | `inherit` | 普通工具继承宿主权限；`op` 启用旧只读白名单和仅账本写模式；`tier` 启用旧档位模式；其他值按继承处理 |
 | `ROUTER_KIT_T_GATE` | 开 | `0` 关整道权限门，只留派活留痕与在飞计数 |
 | `ROUTER_KIT_T_GATE_MODE` | 取设置页 | `observe` / `enforce`，覆盖设置页的「判定门」 |
 | `ROUTER_KIT_T_SUBAGENT_WRAP` | 开 | `0` 不做 `subagent` 包装：门拒绝直接抛出，UI 上是一张失败卡 |
