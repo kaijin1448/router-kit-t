@@ -42,7 +42,7 @@
  * the switch keeps the old behaviour reachable without a redeploy.
  */
 
-const VERSION = "3.6.1"
+const VERSION = "3.6.2"
 
 /**
  * Env:
@@ -2390,10 +2390,27 @@ async function repairSession(ctx, data) {
   repairRunning.add(sessionID)
   try {
     if (!isNetworkTransportError(data?.error)) return
+    if (recoveryEnabled()) {
+      // #22 自动修复不越权：不确定（unknown/未证停）、作废、未关联（无 taskKey）一律不自动续跑。
+      const record = inflight.get(sessionID)
+      if (!record || !record.taskKey || record.superseded === true || record.unknown === true || !recordStopConfirmed(record)) {
+        log(`repair: session=${sessionID} blocked by recovery execution-right (missing/unconfirmed/superseded) -- not resumed`)
+        return
+      }
+      const parent = String(record.parentSessionID ?? "")
+      const supersededSameTask = [...inflight.values()].some((other) =>
+        other && other !== record && String(other.parentSessionID ?? "") === parent &&
+        String(other.taskKey ?? "") === String(record.taskKey) && other.superseded === true)
+      if (supersededSameTask) {
+        log(`repair: session=${sessionID} task=${record.taskKey} superseded -- not resumed`)
+        return
+      }
+    }
     if (typeof ctx?.session?.get !== "function" || typeof ctx?.session?.prompt !== "function") return
     let session = null
     try {
-      session = await ctx.session.get({ sessionID })
+      const query = Promise.resolve().then(() => ctx.session.get({ sessionID }))
+      session = recoveryEnabled() ? await withTimeout(query, recoveryTimeoutMs(), "session.get") : await query
     } catch (error) {
       log(`repair: session.get failed session=${sessionID} (${message(error)}) -- not resumed`)
       return
@@ -5092,6 +5109,8 @@ function ledgerEntries(dir) {
 function sweepLedger(base, now, activeSessionIDs) {
   const removed = { progress: 0, sessions: 0 }
   if (!base || process.env.ROUTER_KIT_T_LEDGER_SWEEP === "0") return removed
+  // #23 恢复实验：旧会话账本未经对账前不得删除（保留恢复/人工核对证据）。
+  if (recoveryEnabled()) return removed
   const routerDir = join(base, ".router")
   if (!lstatSync(routerDir, { throwIfNoEntry: false })?.isDirectory()) return removed
 
@@ -5463,7 +5482,8 @@ function explicitIdleSuccess(payload) {
 function markTodoDoneForIdle(ctx, childSessionID, payload) {
   if (!autoDoneEnabled() || !explicitIdleSuccess(payload)) return
   const record = inflight.get(childSessionID)
-  if (!record || record.pending || record.released === true || !record.parentSessionID || !record.sliceId) return
+  if (!record || record.revisionVoided || record.pending || record.released === true || !record.parentSessionID || !record.sliceId) return
+  if (recoveryEnabled() && !recordStopConfirmed(record)) return
   const base = gateBase(ctx, { sessionID: record.parentSessionID })
   try {
     const plan = readTodoPlan(base, record.parentSessionID)
@@ -5621,7 +5641,7 @@ function promptSliceIds(prompt) {
  */
 function dispatchRow(rows, header, agent, prompt) {
   const owned = rows.filter((row) => rowNamesWorker(row, agent))
-  const candidates = owned.filter((row) => !cellEmpty(row["片"]))
+  const candidates = owned.filter((row) => !cellEmpty(row["片"]) && !(recoveryEnabled() && revisionMarkerOf(row).voided))
   if (candidates.length === 0) return { row: null, why: owned.length === 0 ? "no-row" : "no-piece" }
   if (candidates.length === 1) {
     return { row: candidates[0], why: "only", index: rows.indexOf(candidates[0]) }
@@ -5750,6 +5770,460 @@ function rejectSliceLocate(plan, agent, located, gateLabel) {
  * 放行——那是重试 / 同一次派活被触发两遍，不是在并行写两份。在飞记录没有 `rowPaths`（旧记录、
  * 定位失败、门关掉时登记的那条）判不了，放行并记一行 log。任何异常一律放行。
  */
+/**
+ * #22 实验开关：ROUTER_KIT_T_RECOVERY=1（严格等于 "1"）才启用执行权门与停止证据；
+ * 未设 / 非法值 / 总门关闭均保持 3.6.1 行为。仅在编排总门（ROUTER_KIT_T_GATE!=="0"）开启时生效。
+ */
+function recoveryEnabled() {
+  return String(process.env.ROUTER_KIT_T_RECOVERY ?? "") === "1" &&
+    String(process.env.ROUTER_KIT_T_GATE ?? "").trim() !== "0"
+}
+
+function recoveryTimeoutMs() {
+  const raw = Number(String(process.env.ROUTER_KIT_T_RECOVERY_TIMEOUT_MS ?? "").trim())
+  return Number.isFinite(raw) && raw > 0 ? raw : 300
+}
+
+/** 宿主已明确证实本轮终态（或已确认取消）才叫"证停"；容量释放不等于证停。 */
+function recordStopConfirmed(record) {
+  if (!record || typeof record !== "object") return true
+  return record.cancelConfirmed === true || record.stopConfirmed === true
+}
+
+const RECOVERY_TERMINAL_OUTCOMES = new Set(["completed", "cancelled", "canceled", "failed", "success", "succeeded", "interrupted", "aborted"])
+
+function hostTerminalOutcome(session) {
+  const outcome = String(session?.outcome ?? session?.result?.outcome ?? "").trim().toLowerCase()
+  return RECOVERY_TERMINAL_OUTCOMES.has(outcome) ? outcome : ""
+}
+
+/**
+ * 执行权门（#22，实验）。不可被 observe 降级：不放进 OBSERVABLE_GATES，走 gateDecision 时
+ * 不是观测门。只读，preflight 与真门同判；真派由 trackInflight 同步复核并登记占位。
+ *
+ * 规则：
+ *  - 仅允许已绑定同 child + 同 Task + 同修订 + 非 unknown/取消中的合法续派；
+ *  - 新尝试 / 重试：同父同 taskKey（或同片）存在未证停尝试 -> 拒绝；
+ *  - 跨角色可改文件与在飞未证停记录路径相交、或任一方范围未知/解析不出 -> 保守拒绝。
+ */
+function executionRightsVerdict(event, locate) {
+  if (!recoveryEnabled()) return null
+  const parentSessionID = String(event?.sessionID ?? "")
+  if (!parentSessionID) return null
+  // #23-B/D：先定位（只读、memoized），再做重启未对账保守门与修订隔离判定。
+  const locateMemo = silently(() => (typeof locate === "function" ? locate() : null))
+  const locatedRow = locateMemo?.located?.row ?? null
+  const planNow = locateMemo?.plan ?? null
+  if (planNow?.path && restartPendingLedgers.has(canonicalPath(planNow.path))) {
+    return `执行权门：重启后旧账本（${parentSessionID}）尚未完成对账，保守拒绝写入；请先核对账本或等待自动对账完成。`
+  }
+  const located = locateRowPaths(locate)
+  if (locatedRow && planNow?.ok) {
+    const marker = revisionMarkerOf(locatedRow)
+    if (marker.voided || revisionRowVoided(planNow, locatedRow)) {
+      return `执行权门：修订已作废旧片 #${todoRowId(locatedRow)}（${marker.voidTag || "作废"}），禁止再派；请改派替代片或核对账本。`
+    }
+    if (marker.replaces) {
+      const oldId = marker.replaces
+      const oldRow = (planNow.rows ?? []).find((row) => todoRowId(row) === oldId && revisionMarkerOf(row).voided)
+      if (oldRow) {
+        const oldRecords = [...inflight.values()].filter((record) =>
+          record && typeof record === "object" && String(record.parentSessionID ?? "") === parentSessionID &&
+          String(record.sliceId ?? "") === oldId)
+        const confirmed = oldRecords.length > 0 && oldRecords.every((record) => recordStopConfirmed(record))
+        if (!confirmed) {
+          return `执行权门：修订替代片 #${todoRowId(locatedRow)} 等待旧片 #${oldId} 尝试证停后才能派；旧尝试保持 unknown/未证停。`
+        }
+      }
+    }
+  }
+  const promptTaskKey = located.ordinal > 0 && located.id !== "" ? taskKeyOf(located.ordinal, located.id, located.index) : ""
+  const resumeSessionID = String(event?.input?.sessionID ?? event?.args?.sessionID ?? "").trim()
+  if (resumeSessionID.startsWith("ses") && resumeSessionID !== parentSessionID) {
+    const existing = inflight.get(resumeSessionID)
+    if (!existing || existing.pending === true || existing.owner == null)
+      return `执行权门：续派目标 ${resumeSessionID} 没有本会话已绑定的尝试，拒绝新建尝试。`
+    if (String(existing.parentSessionID ?? "") !== parentSessionID)
+      return `执行权门：续派目标 ${resumeSessionID} 不属于本会话，拒绝。`
+    if (promptTaskKey && String(existing.taskKey ?? "") && String(existing.taskKey) !== promptTaskKey)
+      return `执行权门：续派目标 ${resumeSessionID} 属于别的 Task（${existing.taskKey}），不能借续派改写。`
+    if (located.intent && existing.rowIntent && existing.rowIntent !== located.intent)
+      return `执行权门：续派目标 ${resumeSessionID} 的账本行已变（修订不一致），需人工核对后重派。`
+    if (existing.unknown === true || existing.cancelRequested === true || existing.cancelConfirmed === true)
+      return `执行权门：续派目标 ${resumeSessionID} 处于 unknown/取消中，未确认停止前不许续派。`
+    return null
+  }
+  const active = [...inflight.values()].filter((record) =>
+    record && typeof record === "object" &&
+    String(record.parentSessionID ?? "") === parentSessionID &&
+    !recordStopConfirmed(record),
+  )
+  for (const record of active) {
+    if (promptTaskKey && String(record.taskKey ?? "") === promptTaskKey)
+      return `执行权门：同 Task ${promptTaskKey} 有未确认停止的尝试（${record.childSessionID || record.id || "?"}），拒绝新尝试；先确认停止并核对副作用再显式重试。`
+    if (!promptTaskKey && located.id && String(record.sliceId ?? "") === located.id)
+      return `执行权门：同片 #${located.id} 有未确认停止的尝试（${record.childSessionID || record.id || "?"}），拒绝新尝试。`
+  }
+  if (active.length === 0) return null
+  const own = located.paths
+  for (const record of active) {
+    const theirs = Array.isArray(record.rowPaths) ? record.rowPaths : []
+    if (own.length === 0 || theirs.length === 0)
+      return `执行权门：在飞尝试 ${record.childSessionID || record.id || "?"} 或本片可改文件范围未知/解析不出，保守拒绝写。`
+    const hits = intersectPaths(own, theirs)
+    if (hits.length > 0)
+      return `执行权门：本片可改文件与未证停在飞尝试 ${record.childSessionID || record.id || "?"} 相交（${hits.join("、")}），拒绝并行写。`
+  }
+  return null
+}
+
+/* --- #23-B/D：重启对账与修订隔离（仅在 ROUTER_KIT_T_RECOVERY=1 且总门开启时生效） ------------ */
+/** 实验开关下 setup 时发现的旧会话账本（canonical todo.md 路径）：未对账前门保守拒写、sweep 不删。 */
+const restartPendingLedgers = new Set()
+/** 按 owner(ctx)+父会话 去重的对账状态：ctx -> Map(parentID -> {promise, reconciled, failed}) */
+let restartReconcileStates = new WeakMap()
+let restartRetry = new Set()
+
+/** 表行修订标记：旧片名带 `[作废:r1]`；替代行带 `[修订:r2:替代#N]`（不改六列）。 */
+function revisionMarkerOf(row) {
+  const name = String(row?.["片"] ?? "")
+  const voidMatch = /\[作废(?::([^\]]+))?\]/.exec(name)
+  const replMatch = /\[修订:([^:\]]+):替代#?(\d+)\]/.exec(name)
+  return {
+    voided: !!voidMatch,
+    voidTag: voidMatch?.[1] ?? "",
+    revision: replMatch?.[1] ?? "",
+    replaces: replMatch?.[2] ?? "",
+  }
+}
+
+function revisionRowVoided(plan, row) {
+  const id = todoRowId(row)
+  if (!id) return false
+  return (plan?.rows ?? []).some((candidate) => candidate !== row && todoRowId(candidate) === id && revisionMarkerOf(candidate).voided)
+}
+
+function planRevisionState(plan) {
+  const voided = new Map()
+  const replacements = []
+  for (const row of plan?.rows ?? []) {
+    const marker = revisionMarkerOf(row)
+    const id = todoRowId(row)
+    if (marker.voided && id && !voided.has(id)) voided.set(id, row)
+    if (marker.replaces) replacements.push({ row, replaces: marker.replaces })
+  }
+  return { voided, replacements, hasRevision: voided.size > 0 || replacements.length > 0 }
+}
+
+/** setup 时记录磁盘上已存在的旧会话账本（重启前的账本）；不联网、只读目录。 */
+function markRestartPendingLedgers(base) {
+  if (!recoveryEnabled() || !base) return
+  try {
+    const root = join(base, ".router", "sessions")
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const file = join(root, entry.name, "todo.md")
+      if (lstatSync(file, { throwIfNoEntry: false })?.isFile()) restartPendingLedgers.add(canonicalPath(file))
+    }
+  } catch {
+    // 没有目录 / 读不到：没有旧账本需要暂缓
+  }
+}
+
+function restartStateMap(ctx) {
+  let map = restartReconcileStates.get(ctx)
+  if (!map) restartReconcileStates.set(ctx, (map = new Map()))
+  return map
+}
+
+/** 父会话 prompt 预热后异步对账；按 owner+父 去重，失败/未完成留待 60s 巡检重查。 */
+function requestRestartReconcile(ctx, parentID, { force = false } = {}) {
+  if (!recoveryEnabled() || !ctx || !parentID) return null
+  const base = gateBase(ctx, { sessionID: parentID })
+  const file = todoPath(base, parentID)
+  if (!file || !restartPendingLedgers.has(canonicalPath(file))) return null
+  const states = restartStateMap(ctx)
+  const prev = states.get(parentID)
+  if (prev?.promise) return prev.promise
+  if (prev?.reconciled && !prev.failed && !force) return Promise.resolve(prev)
+  const state = { ...(prev ?? {}), promise: null, reconciled: false, failed: false, attempts: prev?.attempts ?? 0 }
+  states.set(parentID, state)
+  state.promise = Promise.resolve()
+    .then(() => reconcileRestartForParent(ctx, parentID, file))
+    .catch((error) => {
+      state.failed = true
+      state.reconciled = false
+      restartRetry.add(ctx)
+      log(`restart reconcile failed parent=${parentID}: ${message(error)} -- gate stays conservative`)
+    })
+    .finally(() => { state.promise = null })
+  return state.promise
+}
+
+/** 60s 巡检补对账：查询超时/失败后恢复时再次对账。 */
+function retryRestartReconciles() {
+  if (!recoveryEnabled() || restartPendingLedgers.size === 0) return
+  for (const ctx of [...restartRetry]) {
+    const states = restartStateMap(ctx)
+    for (const parentID of states.keys()) {
+      const file = todoPath(gateBase(ctx, { sessionID: parentID }), parentID)
+      if (!file || !restartPendingLedgers.has(canonicalPath(file))) continue
+      void requestRestartReconcile(ctx, parentID, { force: true })
+    }
+  }
+}
+
+/**
+ * 重启对账：先读会话账本（todo.md），再分页 session.list，再 get 核直属身份（父/agent/rt-*）。
+ * 仅强关联（显式 taskKey/sliceId 或 prompt 片号唯一命中该 worker 行）才恢复为 inflight 正式记录；
+ * 缺绑定的历史 child 以无 taskKey 的 unknown 保留；旧表无观测的行保留 unknown 并提示人工核对。
+ * 不将空列表当停止，不用时间窗猜旧代次；结果只写既有 inflight 权威，不写第二份状态源。
+ */
+async function reconcileRestartForParent(ctx, parentID, todoFile) {
+  const base = gateBase(ctx, { sessionID: parentID })
+  const plan = readTodoPlan(base, parentID)
+  const states = restartStateMap(ctx)
+  const state = states.get(parentID) ?? {}
+  const fail = (why) => {
+    state.failed = true
+    state.reconciled = false
+    restartRetry.add(ctx)
+    log(`restart reconcile pending parent=${parentID} (${why}) -- gate stays conservative`)
+    return false
+  }
+  if (!plan.ok) {
+    // 读不到表头/缺列：没有可恢复的任务意图，但仍清掉待对账标记避免永久拒写。
+    restartPendingLedgers.delete(canonicalPath(todoFile))
+    state.reconciled = true
+    state.failed = false
+    return true
+  }
+  const list = ctx?.session?.list
+  if (typeof list !== "function") return fail("no-list")
+  const rows = []
+  let cursor
+  try {
+    do {
+      const query = cursor ? { parentID, cursor, limit: RECOVER_LIST_LIMIT } : { parentID, limit: RECOVER_LIST_LIMIT }
+      const page = await withTimeout(Promise.resolve().then(() => list.call(ctx.session, query)), recoveryTimeoutMs(), "session.list")
+      const pageRows = sessionPageRows(page)
+      if (!pageRows) throw new Error("session.list returned an invalid page")
+      rows.push(...pageRows)
+      cursor = page?.cursor?.next ?? page?.data?.cursor?.next ?? undefined
+    } while (cursor)
+  } catch (error) {
+    return fail(/timed out/.test(String(message(error))) ? "list-timeout" : "list-failed")
+  }
+  // get 核直属身份（父、agent 必须 rt-*）；查询失败/超时保留未对账，交 60s 重查。
+  const verified = []
+  for (const listedRow of rows) {
+    const id = typeof listedRow?.id === "string" ? listedRow.id : ""
+    if (!id || id === parentID || inflight.has(id)) continue
+    if (typeof ctx?.session?.get !== "function") return fail("no-get")
+    let session
+    try {
+      const got = await withTimeout(Promise.resolve().then(() => ctx.session.get({ sessionID: id })), recoveryTimeoutMs(), "session.get")
+      session = got && typeof got === "object" && "data" in got ? got.data : got
+    } catch (error) {
+      return fail(/timed out/.test(String(message(error))) ? "get-timeout" : "get-failed")
+    }
+    if (!session || String(session.id ?? session.sessionID ?? "") !== id) continue
+    if (String(session.parentID ?? "") !== parentID) continue
+    if (typeof session.agent !== "string" || !/^rt-/.test(session.agent)) continue
+    verified.push(session)
+  }
+  const planTasks = []
+  plan.blocks.forEach((block, blockIndex) => {
+    block.rows.forEach((row, rowIndex) => {
+      const id = todoRowId(row)
+      if (!id) return
+      planTasks.push({ row, id, key: taskKeyOf(blockIndex + 1, id, rowIndex), blockIndex, rowIndex })
+    })
+  })
+  const strongTaskFor = (session) => {
+    const explicitTask = String(session.taskKey ?? session.metadata?.taskKey ?? "").trim()
+    if (explicitTask) {
+      const hit = planTasks.filter((task) => task.key === explicitTask)
+      return hit.length === 1 ? hit[0] : null
+    }
+    const explicitSlice = String(session.sliceId ?? session.metadata?.sliceId ?? "").trim()
+    if (explicitSlice) {
+      const id = explicitSlice.replace(/[^0-9]/g, "")
+      const hit = planTasks.filter((task) => task.id === id)
+      return hit.length === 1 ? hit[0] : null
+    }
+    const rawText = [
+      session.prompt,
+      session.metadata?.prompt,
+      session.input?.prompt,
+      ...(Array.isArray(session.messages)
+        ? session.messages.map((item) => (typeof item === "string" ? item : (item?.info?.text ?? item?.text ?? "")))
+        : []),
+    ].filter((text) => typeof text === "string").join("\n")
+    if (!rawText.trim()) return null
+    const ids = promptSliceIds(rawText)
+    if (ids.length === 0) return null
+    const hits = planTasks.filter((task) => ids.includes(task.id) && rowNamesWorker(task.row, session.agent))
+    return hits.length === 1 ? hits[0] : null
+  }
+  const mono = monoNow()
+  const matchedKeys = new Set()
+  let restoredCount = 0
+  for (const session of verified) {
+    const childID = String(session.id ?? session.sessionID ?? "").trim()
+    if (!childID || inflight.has(childID)) continue
+    const task = strongTaskFor(session)
+    const created = sessionCreatedAt(session) ?? Date.now()
+    const rawOutcome = hostTerminalOutcome(session)
+    const restartBackgroundConflict = rawOutcome !== "" && sessionBackgroundHasChild(session, childID)
+    const outcome = restartBackgroundConflict ? "" : rawOutcome
+    if (task) {
+      const row = task.row
+      matchedKeys.add(task.key)
+      inflight.set(childID, {
+        owner: ctx, childSessionID: childID, parentSessionID: parentID, agent: String(session.agent ?? ""),
+        slice: String(row["片"] ?? "").replace(/[`*~]/g, "").replace(/\s+/g, " ").trim().slice(0, 40),
+        at: created, startedAt: created, atMono: mono, startedMono: mono,
+        id: `restart:${childID}`, callId: `restart:${childID}`, budgetMin: null, progressPath: "",
+        rowPaths: cellPaths(row["可改文件"]), sliceId: task.id, rowIntent: JSON.stringify(row),
+        taskKey: task.key, attempt: 1, pending: false, completeState: outcome ? "cancelled" : null,
+        unknown: !outcome, unknownReason: outcome ? null : "restart-restored",
+        stopConfirmed: !!outcome,
+        stopEvidence: { kind: "restart-reconcile", outcome: outcome || "", at: Date.now() },
+        cancelRequested: false,
+        cancelConfirmed: ["cancelled", "canceled", "interrupted", "aborted"].includes(outcome),
+        cancelResponse: null, backgroundBlocked: restartBackgroundConflict,
+        notifiedStale: false, notifiedIdle: false, notifiedComplete: true,
+        finalOutcome: outcome || null, released: !!outcome, releasedMono: outcome ? mono : null,
+        superseded: false, recovered: true,
+      })
+      restoredCount += 1
+    } else {
+      // 缺绑定的历史 child：无 taskKey 的 unknown 保留证据，阻塞冲突与范围未知写；不猜绑定。
+      inflight.set(childID, {
+        owner: ctx, childSessionID: childID, parentSessionID: parentID, agent: String(session.agent ?? ""),
+        slice: "", at: created, startedAt: created, atMono: mono, startedMono: mono,
+        id: `restart:${childID}`, callId: `restart:${childID}`, budgetMin: null, progressPath: "",
+        rowPaths: [], sliceId: "", rowIntent: "", taskKey: "", attempt: 1, pending: false,
+        completeState: null, unknown: true, unknownReason: "restart-unbound",
+        stopEvidence: { kind: "restart-reconcile", outcome: hostTerminalOutcome(session) || "", unbound: true, at: Date.now() },
+        stopConfirmed: false, cancelRequested: false, cancelConfirmed: false, cancelResponse: null,
+        backgroundBlocked: sessionBackgroundHasChild(session, childID), notifiedStale: false, notifiedIdle: false, notifiedComplete: true,
+        finalOutcome: null, released: false, releasedMono: null, superseded: false,
+        recovered: true, recoveredUnbound: true,
+      })
+    }
+  }
+  // 旧表无观测且无法排除遗失尝试：保留 unknown 并提示人工核对（空列表同样不算停止）。
+  for (const task of planTasks) {
+    if (matchedKeys.has(task.key)) continue
+    const row = task.row
+    if (todoRowDone(row, plan.header)) continue
+    if (revisionMarkerOf(row).voided || revisionRowVoided(plan, row)) continue
+    const key = `restart-unobserved:${parentID}:${task.key}`
+    if (inflight.has(key)) continue
+    inflight.set(key, {
+      owner: ctx, childSessionID: "", parentSessionID: parentID,
+      agent: String(row.worker ?? "").replace(/[^A-Za-z0-9_-]/g, "") || "",
+      slice: String(row["片"] ?? "").replace(/[`*~]/g, "").replace(/\s+/g, " ").trim().slice(0, 40),
+      at: Date.now(), startedAt: Date.now(), atMono: mono, startedMono: mono,
+      id: key, callId: key, budgetMin: null, progressPath: "", rowPaths: cellPaths(row["可改文件"]),
+      sliceId: task.id, rowIntent: JSON.stringify(row), taskKey: task.key, attempt: 1, pending: false,
+      completeState: null, unknown: true, unknownReason: "restart-unobserved",
+      stopEvidence: { kind: "restart-reconcile", unobserved: true, at: Date.now() }, stopConfirmed: false,
+      cancelRequested: false, cancelConfirmed: false, cancelResponse: null, backgroundBlocked: false,
+      notifiedStale: false, notifiedIdle: false, notifiedComplete: true, finalOutcome: null,
+      released: false, releasedMono: null, superseded: false, recovered: true,
+    })
+    try {
+      statusByContext.get(ctx)?.notice(parentID, `重启对账：旧账本片 #${task.id} 无宿主可观测尝试，无法排除遗失尝试，请人工核对（unknown，不自动重派）。`)
+    } catch {}
+  }
+  restartPendingLedgers.delete(canonicalPath(todoFile))
+  state.reconciled = true
+  state.failed = false
+  state.attempts = (state.attempts ?? 0) + 1
+  log(`restart reconcile done parent=${parentID} restored=${restoredCount} unbound=${verified.length - restoredCount} rows=${planTasks.length} list=${rows.length}`)
+  return true
+}
+
+/** 修订落地：旧片在飞绑定按原取消入口 request 一次；未绑定旧片保留 unknown 占位（不改新目标）。 */
+function enforceRevisionForParent(ctx, parentID) {
+  if (!recoveryEnabled() || !ctx || !parentID) return
+  try {
+    const plan = readTodoPlan(gateBase(ctx, { sessionID: parentID }), parentID)
+    if (!plan.ok) return
+    const rev = planRevisionState(plan)
+    if (!rev.hasRevision) return
+    const mono = monoNow()
+    for (const [oldId, oldRow] of rev.voided) {
+      const records = [...inflight.values()].filter((record) =>
+        record && typeof record === "object" && record.owner === ctx &&
+        String(record.parentSessionID ?? "") === parentID && String(record.sliceId ?? "") === oldId &&
+        record.pending !== true && record.recoveredUnbound !== true)
+      if (records.length > 0) {
+        for (const record of records) {
+          record.revisionVoided = true
+          if (recordStopConfirmed(record)) continue
+          record.unknown = true
+          record.unknownReason = record.unknownReason || "revision-cancelled"
+          record.stopEvidence ??= { kind: "revision", oldId, at: Date.now() }
+          if (!record.cancelRequested) {
+            record.cancelRequested = true
+            requestRevisionCancel(ctx, record, oldId)
+          }
+        }
+        continue
+      }
+      const key = `revision-unbound:${parentID}:${oldId}`
+      if (inflight.has(key)) continue
+      const entry = plan.blocks.flatMap((block, blockIndex) => block.rows.map((row, rowIndex) => ({
+        row, key: taskKeyOf(blockIndex + 1, oldId, rowIndex),
+      }))).find((item) => todoRowId(item.row) === oldId)
+      inflight.set(key, {
+        owner: ctx, childSessionID: "", parentSessionID: parentID,
+        agent: String(oldRow.worker ?? "").replace(/[^A-Za-z0-9_-]/g, "") || "",
+        slice: String(oldRow["片"] ?? "").replace(/[`*~]/g, "").replace(/\s+/g, " ").trim().slice(0, 40),
+        at: Date.now(), startedAt: Date.now(), atMono: mono, startedMono: mono,
+        id: key, callId: key, budgetMin: null, progressPath: "", rowPaths: cellPaths(oldRow["可改文件"]),
+        sliceId: oldId, rowIntent: JSON.stringify(oldRow), taskKey: entry?.key ?? taskKeyOf(1, oldId, 0),
+        attempt: 1, pending: false, completeState: null, unknown: true, unknownReason: "revision-unbound",
+        stopEvidence: { kind: "revision", oldId, unbound: true, at: Date.now() },
+        cancelRequested: false, cancelConfirmed: false, cancelResponse: null, backgroundBlocked: false,
+        notifiedStale: false, notifiedIdle: false, notifiedComplete: true, finalOutcome: null,
+        released: false, releasedMono: null, superseded: false, revisionVoided: true,
+      })
+      try {
+        statusByContext.get(ctx)?.notice(parentID, `修订：旧片 #${oldId} 未绑定在飞记录，保留 unknown，请人工核对是否仍有旧执行。`)
+      } catch {}
+    }
+  } catch (error) {
+    log(`revision enforce failed: ${message(error)}`)
+  }
+}
+
+/** 按原取消入口（interrupt）请求一次；响应先记录，未经宿主证实不单独确认停止。 */
+function requestRevisionCancel(ctx, record, oldId) {
+  if (!record?.childSessionID || typeof ctx?.session?.interrupt !== "function") return
+  const childID = record.childSessionID
+  void Promise.resolve().then(async () => {
+    try {
+      const response = await withTimeout(
+        Promise.resolve().then(() => ctx.session.interrupt({ sessionID: childID, resume: false })),
+        recoveryTimeoutMs(), "session.interrupt")
+      const unwrapped = response && typeof response === "object" && "data" in response ? response.data : response
+      record.cancelResponse = {
+        interrupted: typeof unwrapped?.interrupted === "boolean" ? unwrapped.interrupted : null,
+        error: null, at: Date.now(), source: "revision",
+      }
+      log(`revision cancel requested: parent=${record.parentSessionID} old=#${oldId} child=${childID} interrupted=${record.cancelResponse.interrupted}`)
+    } catch (error) {
+      record.cancelResponse = { interrupted: null, error: cancelErrorMessage(error), at: Date.now(), source: "revision" }
+      log(`revision cancel failed: parent=${record.parentSessionID} old=#${oldId} child=${childID} (${cancelErrorMessage(error)})`)
+    }
+  })
+}
+
 function inflightClashVerdict(agent, own, row, parentSessionID) {
   if (!parentSessionID) return null
   if (!(inflight instanceof Map)) return null
@@ -6757,9 +7231,12 @@ function inflightBudgetAgeMs(record, mono = monoNow()) {
  */
 function pruneInflight(mono = monoNow()) {
   let dropped = 0
+  const recovery = recoveryEnabled()
   for (const [key, record] of inflight) {
     // Failed idle records remain queryable without occupying a slot; expire from release time.
     if (record?.released === true) {
+      // #22：未证停记录不因 TTL 删除（留证据与冲突占用）；只有证停的已释放记录才过期。
+      if (recovery && !recordStopConfirmed(record)) continue
       if (mono - Number(record.releasedMono) < INFLIGHT_DEAD_MS) continue
       inflight.delete(key)
       dropped += 1
@@ -6767,6 +7244,7 @@ function pruneInflight(mono = monoNow()) {
     }
     // 已判 unknown 的记录：不占名额、不再提醒，只按"从判死时刻起"再留一个窗口。
     if (record?.unknown === true) {
+      if (recovery) continue
       if (mono - Number(record.unknownMono ?? record.atMono ?? mono) < INFLIGHT_DEAD_MS) continue
       inflight.delete(key)
       dropped += 1
@@ -6780,6 +7258,17 @@ function pruneInflight(mono = monoNow()) {
       // 零候选占位（after 回来一个候选都没找到）：等 PENDING_EMPTY_GRACE_MS 就回收，不必熬到判死线。
       const emptySince = Number(record?.pendingEmptySince ?? 0)
       if (emptySince > 0 && Date.now() - emptySince > PENDING_EMPTY_GRACE_MS) {
+        if (recovery) {
+          // 零候选不得解锁执行权：保留记录并标 unknown 原因，不删、不 supersede。
+          if (record.unknown !== true) {
+            record.unknown = true
+            record.unknownMono = mono
+            record.unknownSince = Date.now()
+            record.unknownReason = "no-candidate"
+            log(`inflight prune: parent=${parent} agent=${agent} pending 零候选超宽限 -- 标 unknown(no-candidate)，保留冲突占用`)
+          }
+          continue
+        }
         inflight.delete(key)
         statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：未收到派发回执，名额已释放，请核对实际结果。`)
         dropped += 1
@@ -6788,6 +7277,16 @@ function pruneInflight(mono = monoNow()) {
       }
       const budgetAge = inflightBudgetAgeMs(record, mono)
       if (!(budgetAge >= deadMs)) continue
+      if (recovery) {
+        if (record.unknown !== true) {
+          record.unknown = true
+          record.unknownMono = mono
+          record.unknownSince = Date.now()
+          record.unknownReason = "pending-timeout"
+          log(`inflight prune: parent=${parent} agent=${agent} pending 超判死线 -- 标 unknown(pending-timeout)，保留记录`)
+        }
+        continue
+      }
       inflight.delete(key)
       statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：未收到派发确认，请核对任务是否已启动。`)
       dropped += 1
@@ -6797,6 +7296,16 @@ function pruneInflight(mono = monoNow()) {
     if (!(age >= deadMs)) continue
     // 已收到回执的正式记录：结局已知，过期就回收（保留旧行为）。
     if (record.completeState != null && record.completeState !== "") {
+      if (recovery && !recordStopConfirmed(record)) {
+        if (record.unknown !== true) {
+          record.unknown = true
+          record.unknownMono = mono
+          record.unknownSince = Date.now()
+          record.unknownReason = "unconfirmed-receipt-timeout"
+          log(`inflight unknown: parent=${parent} agent=${agent} child=${record.childSessionID} 有回执但未证停，超时标 unknown -- 保留记录与冲突`)
+        }
+        continue
+      }
       inflight.delete(key)
       if (record.notifiedComplete !== true) statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：记录已回收，未确认停止。请核对已有产出。`)
       dropped += 1
@@ -6805,6 +7314,7 @@ function pruneInflight(mono = monoNow()) {
     // 正式记录过判死线但没有回执：不知道它是否还在跑。不再直接删，改标 unknown——
     // 不占并发名额（容量记账），但仍占文件冲突（不变量：容量释放 ≠ 停止证明 ≠ 可重派）。
     record.unknown = true
+    if (record.unknownReason == null) record.unknownReason = "timeout"
     record.unknownMono = mono
     record.unknownSince = Date.now()
     statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：已过判死线，未确认停止（unknown）。名额已释放，但同一份文件仍不许并行写，请核对实际产出。`)
@@ -7060,7 +7570,17 @@ function nextTaskAttempt(parentSessionID, taskKey) {
  */
 function trackInflight(event, locate, ctx) {
   const parentSessionID = String(event?.sessionID ?? "")
-  if (!parentSessionID) return
+  if (!parentSessionID) return false
+  // #22 真派同步复核并登记：执行权门与 preflight 同判；被拒则不登记。
+  if (recoveryEnabled()) {
+    const rightsBlocked = silently(() => executionRightsVerdict(event, locate))
+    if (rightsBlocked) {
+      log(`inflight execution gate: ${rightsBlocked}`)
+      return false
+    }
+    // #23-D：真派通过门链后落地修订（旧片在飞请求取消一次、未绑定旧片保留 unknown 占位）。
+    enforceRevisionForParent(ctx, parentSessionID)
+  }
   statusByContext.get(ctx)?.changed(parentSessionID)
   const prompt = dispatchPromptText(event)
   const budget = parseBudgetMinutes(prompt)
@@ -7080,9 +7600,17 @@ function trackInflight(event, locate, ctx) {
     if (existing && (existing.owner !== ctx || existing.parentSessionID !== parentSessionID ||
       (taskKey && existing.taskKey && existing.taskKey !== taskKey) || existing.superseded || existing.unknown)) return
     if (existing?.callId === callId && callId.startsWith("id:")) return
+    if (recoveryEnabled()) {
+      if (!existing || existing.pending === true) return false
+      if (existing.cancelRequested === true || existing.cancelConfirmed === true) return false
+      if (located.intent && existing.rowIntent && existing.rowIntent !== located.intent) return false
+    }
     if (ctx) rememberDispatchBaseline(ctx, event, resumeSessionID)
     // 续派同一条子会话：同一个尝试，不涨代次（它本来就是那次派活的延续）。
-    const attempt = Number(existing?.attempt) > 0 ? Number(existing.attempt) : nextTaskAttempt(parentSessionID, taskKey || `child:${resumeSessionID}`)
+    // 恢复模式下已证停后的同 child 是同 Task 的显式重试，新建 attempt（+1）。
+    const attempt = recoveryEnabled() && existing && recordStopConfirmed(existing)
+      ? nextTaskAttempt(parentSessionID, taskKey || existing.taskKey || `child:${resumeSessionID}`)
+      : Number(existing?.attempt) > 0 ? Number(existing.attempt) : nextTaskAttempt(parentSessionID, taskKey || `child:${resumeSessionID}`)
     const noticeLineage = existing ? (existing.noticeLineage ??= Symbol()) : undefined
     const refreshed = {
       childSessionID: resumeSessionID, parentSessionID, owner:ctx,
@@ -7093,21 +7621,27 @@ function trackInflight(event, locate, ctx) {
       rowPaths: located.paths, sliceId: located.id, rowIntent: located.intent, progressFile: null, lastReport: null, released: false, releasedMono: null,
       taskKey: taskKey || String(existing?.taskKey ?? ""), attempt, unknown: false, superseded: false,
       cancelRequested: false, cancelConfirmed: false,
+      stopConfirmed: false, stopEvidence: null, unknownReason: null, cancelResponse: null, backgroundBlocked: false,
       resumed: true, priorIdleAssistant: existing?.idleAssistant ?? existing?.priorIdleAssistant,
       idleMessageIDs: existing?.idleMessageIDs ? new Set(existing.idleMessageIDs) : undefined,
       roundMessageIDs: new Set(), noticeLineage,
     }
     // Object identity is the round token: context from the previous round cannot commit.
     inflight.set(resumeSessionID, refreshed)
-    return
+    return true
   }
   // 新尝试：同一 Task 的旧代次标 superseded（迟到 / 重复回执不许改写新 attempt）。
+  // #22：恢复模式下未证停的旧尝试不得被 superseded 覆盖或删除。
   const attempt = nextTaskAttempt(parentSessionID, taskKey || `call:${callId}`)
   if (taskKey !== "") {
     for (const record of inflight.values()) {
       if (!record || record.owner !== ctx || String(record.parentSessionID ?? "") !== parentSessionID) continue
       if (String(record.taskKey ?? "") !== taskKey) continue
       if (record.superseded === true) continue
+      if (recoveryEnabled() && !recordStopConfirmed(record)) {
+        log(`inflight attempt: parent=${parentSessionID} task=${taskKey} child=${record.childSessionID || record.id || "?"} -- unconfirmed attempt kept (not superseded)`)
+        continue
+      }
       record.superseded = true
       log(`inflight attempt: parent=${parentSessionID} task=${taskKey} child=${record.childSessionID || record.id || "?"} -- superseded by attempt ${attempt}`)
     }
@@ -7150,7 +7684,9 @@ function trackInflight(event, locate, ctx) {
     superseded: false,
     cancelRequested: false,
     cancelConfirmed: false,
+    stopConfirmed: false, stopEvidence: null, unknownReason: null, cancelResponse: null, backgroundBlocked: false,
   })
+  return true
 }
 
 /**
@@ -7230,7 +7766,16 @@ async function recoverInflightChild(key, record) {
   const list = session?.list
   const current = () => inflight.get(key) === record && record.pending && !record.superseded && !record.unknown
   if (!parentID || !current()) return ""
+  const markLost = (reason) => {
+    if (!recoveryEnabled() || !record || !record.pending) return
+    record.unknown = true
+    record.unknownReason = reason
+    record.unknownMono ??= monoNow()
+    record.unknownSince ??= Date.now()
+    record.stopEvidence = { kind: "lost", reason, at: Date.now() }
+  }
   if (typeof list !== "function") {
+    markLost("no-list")
     warnOnce(
       `inflight-recover:${parentID}:no-list`,
       `inflight recover: parent=${parentID} session.list unavailable -- placeholder stays pending`,
@@ -7239,15 +7784,20 @@ async function recoverInflightChild(key, record) {
   }
   let response
   try {
-    response = await list.call(session, { parentID, limit: RECOVER_LIST_LIMIT })
+    const listed = Promise.resolve().then(() => list.call(session, { parentID, limit: RECOVER_LIST_LIMIT }))
+    // #22 失联保护：查询限时，超时即判不可查询（标 unknown/query-timeout），不无限等。
+    response = recoveryEnabled() ? await withTimeout(listed, recoveryTimeoutMs(), "session.list") : await listed
   } catch (error) {
+    const timedOut = /timed out/.test(String(message(error)))
+    markLost(timedOut ? "query-timeout" : "query-failed")
     warnOnce(
       `inflight-recover:${parentID}:list-error`,
       `inflight recover: parent=${parentID} session.list failed (${message(error)}) -- placeholder stays pending`,
     )
     return ""
   }
-  if (!current()) return ""
+  if (!recoveryEnabled() && !current()) return ""
+  if (recoveryEnabled() && !record) return ""
   const rows = sessionPageRows(response)
   if (!rows) {
     warnOnce(
@@ -7302,6 +7852,58 @@ async function recoverInflightChild(key, record) {
 }
 
 /** Whether `background` (any形状) still mentions this child session. */
+/**
+ * #22 失联恢复对账：查询恢复后（下次宿主可查时）若得到明确终态，把 query-timeout/query-failed 的
+ * 未证停记录升级为证停并释放容量/冲突占用；否则保持 unknown 阻塞。
+ */
+function reconcileUnknownRecord(ctx, sessionID, session) {
+  if (!recoveryEnabled()) return false
+  const record = inflight.get(String(sessionID ?? ""))
+  if (!record || record.pending === true || recordStopConfirmed(record)) return false
+  if (!["query-timeout", "query-failed", "lost"].includes(record.unknownReason)) return false
+  // #23-D：无修订标记的 rowIntent 变化只冻结核对，不猜修订。
+  if (record.rowIntent) {
+    try {
+      const base = gateBase(ctx, { sessionID: record.parentSessionID })
+      const plan = readTodoPlan(base, record.parentSessionID)
+      if (plan.ok) {
+        const row = plan.rows.find((candidate) => todoRowId(candidate) === String(record.sliceId ?? ""))
+        if (row && JSON.stringify(row) !== record.rowIntent) {
+          const marker = revisionMarkerOf(row)
+          if (!marker.voided && !marker.replaces && !revisionRowVoided(plan, row)) {
+            record.reconcileFrozen = true
+            record.unknown = true
+            record.unknownReason = record.unknownReason || "intent-changed"
+            return false
+          }
+        }
+      }
+    } catch {}
+  }
+  const outcome = hostTerminalOutcome(session)
+  if (!outcome) return false
+  if (sessionBackgroundHasChild(session, String(sessionID ?? ""))) {
+    // 终态但 background 仍含该 child：仍有后台工作，不算证停，保持 unknown 与阻塞。
+    record.backgroundBlocked = true
+    record.unknown = true
+    record.unknownReason = record.unknownReason || "background-blocked"
+    record.stopEvidence = { kind: "reconcile-background", outcome, at: Date.now() }
+    log(`inflight reconcile blocked: child=${sessionID} outcome=${outcome} -- background still mentions child`)
+    return false
+  }
+  record.stopConfirmed = true
+  record.cancelConfirmed = ["cancelled", "canceled", "interrupted", "aborted"].includes(outcome) ? true : record.cancelConfirmed
+  record.stopEvidence = { kind: "reconcile", outcome, at: Date.now() }
+  record.unknown = false
+  record.unknownReason = null
+  record.released = true
+  record.releasedMono = monoNow()
+  dispatchBaselines.delete(String(sessionID))
+  log(`inflight reconcile: child=${sessionID} outcome=${outcome} -- stop confirmed, execution right released`)
+  return true
+}
+
+/** Whether `background` (any形状) still mentions this child session. */
 function backgroundMentions(background, sessionID) {
   if (background === null || background === undefined || background === false) return false
   if (typeof background === "string") return background.includes(sessionID)
@@ -7312,6 +7914,18 @@ function backgroundMentions(background, sessionID) {
     // 循环结构等：说不清就当它还在跑（不释放），判死会兜底。
     return true
   }
+}
+
+/** 宿主会话对象的 background 是否仍含该 child（兼容 after.background / after.result.background 等形状）。 */
+function sessionBackgroundHasChild(session, sessionID) {
+  const child = String(sessionID ?? "")
+  if (!child || !session || typeof session !== "object") return false
+  return [
+    session.background,
+    session.result?.background,
+    session.data?.background,
+    session.data?.result?.background,
+  ].some((background) => backgroundMentions(background, child))
 }
 
 /** ROUTER_KIT_T_IDLE_RELEASE=0 turns the experimental.idle release off (纯巡检模式). */
@@ -7329,7 +7943,21 @@ function releaseInflightByChild(sessionID, background) {
   if (!childSessionID) return null
   const record = inflight.get(childSessionID)
   if (!record || record.pending || record.released || record.unknown) return null
-  if (backgroundMentions(background, childSessionID)) return null
+  if (backgroundMentions(background, childSessionID)) {
+    if (recoveryEnabled()) record.backgroundBlocked = true
+    return null
+  }
+  if (recoveryEnabled()) {
+    // #22 容量与执行权分离：未经宿主明确终态证实，裸 idle / 空回执不得证停，也不得释放容量。
+    if (!recordStopConfirmed(record)) {
+      log(`inflight release deferred: child=${childSessionID} unconfirmed stop -- kept`)
+      return null
+    }
+    dispatchBaselines.delete(childSessionID)
+    record.released = true
+    record.releasedMono = monoNow()
+    return record
+  }
   // 子会话这一轮结束：这次派活的基线也一起丢（它不会再改那些文件）。
   dispatchBaselines.delete(childSessionID)
   // Keep receipt evidence in the existing released window; a bare idle has none.
@@ -7355,6 +7983,7 @@ function releaseInflightByConfirmedChild(sessionID) {
   dispatchBaselines.delete(childSessionID)
   const record = inflight.get(childSessionID)
   if (!record || record.pending === true || record.released === true) return false
+  if (recoveryEnabled() && !recordStopConfirmed(record)) return false
   // 已判 unknown 的记录拿到宿主明确的停止证据：这是唯一能把 unknown 升级为"确认停止"的路径。
   // 留着当证据（不再占名额、也不再占文件冲突），不再直接删——删掉就等于把证据也丢了。
   if (record.unknown === true) {
@@ -7405,6 +8034,8 @@ function canDeliverIdle(record) {
 }
 
 function notifyCompleteToParent(record, outcome, mono = monoNow()) {
+  // #23-D：作废旧片的迟到结果仅留旧记录：不通知父会话、不覆盖新目标。
+  if (record?.revisionVoided === true) return null
   if (!completeNoticeEnabled() || record.notifiedComplete) return null
   const child = record.childSessionID
   record.notifiedComplete = true
@@ -7677,6 +8308,8 @@ function sweepInflight(now = Date.now()) {
   // now 是墙钟：JSONL 时间戳与巡检按墙钟比对；在飞记录年龄另算单调差。
   const mono = monoNow()
   pruneInflight(mono)
+  // #23-B：60 秒巡检重查（补对账 / 查询恢复后再次对账）。
+  retryRestartReconciles()
   try {
     sweepRepairCounts(now)
   } catch (error) {
@@ -7859,7 +8492,8 @@ async function routerCancelSessions(input, context, ctx) {
       if (typeof ctx.session?.list !== "function") throw new Error("session.list API unavailable")
       let cursor
       do {
-        const page = await ctx.session.list(cursor ? { cursor, limit: 100 } : { parentID, limit: 100 })
+        const listed = Promise.resolve().then(() => ctx.session.list(cursor ? { cursor, limit: 100 } : { parentID, limit: 100 }))
+        const page = recoveryEnabled() ? await withTimeout(listed, recoveryTimeoutMs(), "session.list") : await listed
         const rows = sessionPageRows(page)
         if (!rows) throw new Error("session.list returned an invalid page")
         children.push(...rows)
@@ -7873,8 +8507,12 @@ async function routerCancelSessions(input, context, ctx) {
           continue
         }
         try {
-          const response = await ctx.session.get({ sessionID })
+          const queried = Promise.resolve().then(() => ctx.session.get({ sessionID }))
+          const response = recoveryEnabled()
+            ? await withTimeout(queried, recoveryTimeoutMs(), "session.get")
+            : await queried
           const session = unwrap(response)
+          if (recoveryEnabled()) reconcileUnknownRecord(ctx, sessionID, session)
           if (!session || session.id !== sessionID) {
             refuse(sessionID, "session lookup returned no matching session")
             continue
@@ -7923,6 +8561,89 @@ async function routerCancelSessions(input, context, ctx) {
         // 取消请求先落在记录上（不代表已停）：视图据此显示 cancel_requested。
         const pendingRecord = inflight.get(sessionID)
         if (pendingRecord && pendingRecord.pending !== true) pendingRecord.cancelRequested = true
+        if (recoveryEnabled()) {
+          if (reconcileUnknownRecord(ctx, sessionID, session)) {
+            // 查询已确认终态：先对账证停，再照常记录取消请求响应。
+          }
+          const record = inflight.get(sessionID)
+          let response = null
+          let interruptError = null
+          try {
+            const interrupted = Promise.resolve().then(() => ctx.session.interrupt({ sessionID, resume: false }))
+            response = unwrap(await withTimeout(interrupted, recoveryTimeoutMs(), "session.interrupt"))
+          } catch (error) {
+            interruptError = cancelErrorMessage(error)
+          }
+          record && record.pending !== true && (record.cancelResponse = {
+            interrupted: typeof response?.interrupted === "boolean" ? response.interrupted : null,
+            error: interruptError,
+            at: Date.now(),
+          })
+          // 未经宿主证实不得单独确认停止：限时查本轮终态 + 无 background 冲突才释放。
+          let terminal = null
+          let queryFailed = false
+          let cancelBackgroundBlocked = false
+          try {
+            const queried = Promise.resolve().then(() => ctx.session.get({ sessionID }))
+            const after = unwrap(await withTimeout(queried, recoveryTimeoutMs(), "session.get"))
+            terminal = hostTerminalOutcome(after)
+            cancelBackgroundBlocked = terminal !== "" && sessionBackgroundHasChild(after, sessionID)
+            if (record && record.pending !== true && cancelBackgroundBlocked) {
+              // 终态但 background 仍含该 child：后台可能仍在跑，不得确认停止/释放。
+              record.backgroundBlocked = true
+              safeLog(`router_cancel background conflict: child=${sessionID} terminal=${terminal} -- staying unknown`)
+            }
+            if (record && record.pending !== true && terminal && !record.backgroundBlocked && !cancelBackgroundBlocked && record.reconcileFrozen !== true) {
+              record.stopConfirmed = true
+              record.cancelConfirmed = ["cancelled", "canceled", "interrupted", "aborted"].includes(terminal) ? true : record.cancelConfirmed
+              record.stopEvidence = { kind: "cancel-terminal", outcome: terminal, response: record.cancelResponse, at: Date.now() }
+              record.unknown = false
+              record.unknownReason = null
+              record.released = true
+              record.releasedMono = monoNow()
+              dispatchBaselines.delete(sessionID)
+              safeLog(`router_cancel release: child=${sessionID} terminal=${terminal} -- execution right confirmed stopped`)
+            } else if (record && record.pending !== true) {
+              record.cancelNotConfirmed = true
+              record.unknown = true
+              record.unknownReason = record.unknownReason === "background-blocked" ? record.unknownReason : "cancel-unconfirmed"
+              record.unknownMono ??= monoNow()
+              record.unknownSince ??= Date.now()
+              record.stopEvidence = {
+                kind: "cancel-unconfirmed",
+                outcome: terminal || null,
+                backgroundBlocked: record.backgroundBlocked === true || cancelBackgroundBlocked,
+                response: record.cancelResponse,
+                at: Date.now(),
+              }
+            }
+          } catch (error) {
+            queryFailed = true
+            const reason = /timed out/.test(String(message(error))) ? "query-timeout" : "query-failed"
+            if (record && record.pending !== true) {
+              record.cancelNotConfirmed = true
+              record.unknown = true
+              record.unknownReason = reason
+              record.unknownMono ??= monoNow()
+              record.unknownSince ??= Date.now()
+            }
+            safeLog(`router_cancel verify failed session=${sessionID}: ${cancelErrorMessage(error)}`)
+          }
+          // 未确认停止（含 background 冲突/先前 idle 已标冲突）只计 running，不列入 cancelled/alreadyFinished。
+          const cancelStopConfirmed = record
+            ? record.pending !== true && record.stopConfirmed === true
+            : false
+          if (queryFailed || !terminal || cancelBackgroundBlocked || !cancelStopConfirmed) {
+            running += 1
+          } else if (response?.interrupted === true) {
+            statusByContext.get(ctx)?.notice(parentID, `${session.agent} 已确认停止：${sessionID}`)
+            cancelled.push(sessionID)
+            running += 1
+          } else {
+            alreadyFinished += 1
+          }
+          continue
+        }
         const result = unwrap(await ctx.session.interrupt({ sessionID, resume: false }))
       if (typeof result?.interrupted !== 'boolean') throw Error('停止尚未确认')
       if (result?.interrupted === true) {
@@ -8771,6 +9492,11 @@ function dispatchGateChain(event, base, locate, opts = {}) {
   // 同片上一次空回执：原样重派直接被拒（不参与 observe 模式，与重试门同级——它判的是"这一轮会不会白烧"）。
   const emptyReject = emptyReplyVerdict(event, locateSlice)
   if (emptyReject) return emptyReject
+  // #22 执行权门：实验开关下生效，不可被 observe 降级（gateDecision 仅对 OBSERVABLE_GATES 降级）。
+  if (recoveryEnabled()) {
+    const rightsReject = silently(() => executionRightsVerdict(event, locateSlice))
+    if (rightsReject) return gateDecision("execution", "unconfirmed-stop", rightsReject)
+  }
   const decision = (
     gateDecision("orch", "no-row", orchestrationVerdict(event, base, locateSlice), opts.observed) ??
     gateDecision("plan", "no-advisor-row", planGateVerdict(event, base, locateSlice), opts.observed) ??
@@ -9046,6 +9772,10 @@ export function __resetForTest() {
   ctxDumpDone = false
   if (inflightTimer) clearInterval(inflightTimer)
   inflightTimer = null
+  // #23：清理重启对账/修订占位与去重表（模拟重启可复用同目录旧账本）。
+  restartPendingLedgers.clear()
+  restartReconcileStates = new WeakMap()
+  restartRetry = new Set()
 }
 
 /** Test-only: 清掉内存态配置与角色表，让下一个用例能测"storage 为空"的路径。 */
@@ -9915,8 +10645,13 @@ async function registerIdleRelease(ctx) {
           return
         }
         const current = inflight.get(sessionID)
-        if ((expected && expected !== current) || backgroundMentions(payload?.background, sessionID)) return
-        if (current && (current.owner !== ctx || current.pending || current.released || current.completeState || current.unknown)) return
+        if ((expected && expected !== current) || backgroundMentions(payload?.background, sessionID)) {
+          if (recoveryEnabled() && current && backgroundMentions(payload?.background, sessionID)) current.backgroundBlocked = true
+          return
+        }
+        // #22 提交前复核 owner/记录对象/轮次：异步返回不得改写别人的或上一轮的记录。
+        if (current && current.owner !== ctx) return
+        if (current && (current.owner !== ctx || current.pending || current.released || current.completeState || (current.unknown && !(recoveryEnabled() && ["query-timeout", "lost", "revision-cancelled"].includes(current.unknownReason))))) return
         if (current?.superseded) {
           // A bare host idle may return the old slot, but must not accept a receipt or touch its Task.
           if (!expected && !Array.isArray(payload?.messages) && !payload?.status && !payload?.result && !payload?.error && payload?.success == null && idleReleaseEnabled()) {
@@ -9967,6 +10702,24 @@ async function registerIdleRelease(ctx) {
         if (state === "unknown" && warnEmptyChildRun(ctx, sessionID, payload, shape, current)) state = "empty-reply"
         if (!current) return
         current.completeState = state
+        if (recoveryEnabled()) {
+          const statusText = String(payload?.status ?? payload?.result?.status ?? payload?.outcome ?? "").trim()
+          const explicitTerminal = statusText !== "" && state !== "unknown" && state !== "empty-reply"
+          current.stopEvidence = { kind: "idle", state, status: statusText || null, round: current.id ?? current.callId ?? "", at: Date.now() }
+          if (explicitTerminal) {
+            current.stopConfirmed = true
+            current.unknown = false
+            if (current.unknownReason === "query-timeout" || current.unknownReason === "lost") current.unknownReason = null
+          } else if (state === "empty-reply") {
+            current.unknown = true
+            current.unknownReason = "empty-reply"
+            current.unknownMono ??= monoNow()
+          } else if (!statusText) {
+            current.unknown = true
+            current.unknownReason = current.unknownReason ?? "bare-idle"
+            current.unknownMono ??= monoNow()
+          }
+        }
         if (state === "ready") markTodoDoneForIdle(ctx, sessionID, payload)
         if (completeNoticeEnabled()) notifyCompleteToParent(current, shape)
         else notifyIdleToParent(sessionID, payload?.background)
@@ -10827,6 +11580,8 @@ const __pluginDefinition = {
     } catch {
       // logging must never block setup
     }
+    // #23-B：实验开关下记录启动时已存在的旧会话账本；setup 不联网，只读目录，之后由 prompt 预热后异步对账。
+    markRestartPendingLedgers(ctxDirectory(ctx))
     setTimeout(() => {
       try {
         const active = new Set(Array.from(inflight.values(), (record) => record.parentSessionID))
@@ -11152,6 +11907,15 @@ const __pluginDefinition = {
               confirmSelfPlanIdentity(sessionID, info, selfPlanGeneration)
             })
             .catch((error) => log(`session dir prewarm failed (${message(error)})`))
+        }
+        // #23-B/D：父会话 prompt 预热后异步对账（按 owner+父去重）；修订触发取消/unknown 占位。
+        if (recoveryEnabled() && sessionID) {
+          try {
+            enforceRevisionForParent(ctx, sessionID)
+            void requestRestartReconcile(ctx, sessionID)
+          } catch (error) {
+            log(`restart reconcile hook failed: ${message(error)}`)
+          }
         }
         const text = typeof event?.prompt?.text === "string" ? event.prompt.text.trim() : ""
         const image = turnHasImage(event)

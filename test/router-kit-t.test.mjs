@@ -13056,3 +13056,739 @@ test("baseline：2MB 上限——300KB 的 .js 进基线，3MB 的不进", async
     __resetForTest()
   }
 })
+
+/* --- 阶段 3 #22：执行权门、取消与失联保护（实验开关 ROUTER_KIT_T_RECOVERY=1） ------------------- */
+const P3_FILES = { 1: "plugin/router-kit-t.js", 2: "test/router-kit-t.test.mjs", 3: "plugin/router-kit-t.js" }
+const P3_TABLE = planned([
+  TODO_HEADER, TODO_SEP,
+  todoRow(1, "改门", "rt-builder", P3_FILES[1], "B1"),
+  todoRow(2, "补测", "rt-verify", P3_FILES[2], "B1"),
+  todoRow(3, "交叉", "rt-scout", P3_FILES[3], "B2"),
+])
+function withP3Env(extra = {}) {
+  const keys = ["ROUTER_KIT_T_RECOVERY", "ROUTER_KIT_T_GATE", "ROUTER_KIT_T_GATE_MODE", "ROUTER_KIT_T_FILE_CLASH", "ROUTER_KIT_T_RECOVERY_TIMEOUT_MS", ...Object.keys(extra)]
+  const saved = {}
+  for (const key of keys) saved[key] = process.env[key]
+  process.env.ROUTER_KIT_T_RECOVERY = "1"
+  for (const [key, value] of Object.entries(extra)) {
+    if (value === undefined) delete process.env[key]
+    else process.env[key] = value
+  }
+  return () => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key]
+      else process.env[key] = saved[key]
+    }
+    __resetForTest()
+  }
+}
+const p3Prompt = (sliceId, agent) => `#${sliceId} 第${sliceId}片\n可改文件：${P3_FILES[sliceId]}\n预算 4 分钟`
+const p3Event = (parent, sliceId, agent, id) => ({ ...dispatchOf(parent, agent, p3Prompt(sliceId, agent)), id })
+async function p3Dispatch(kit, parent, sliceId, agent, childID, id) {
+  const event = p3Event(parent, sliceId, agent, id)
+  kit.toolBefore(event)
+  if (childID) {
+    kit.toolAfter({ ...event, result: { metadata: { sessionID: childID } } })
+  }
+  return event
+}
+const p3Ready = (extra = {}) => ({
+  sessionID: extra.sessionID,
+  status: "completed",
+  background: [],
+  messages: [{ info: { role: "assistant", id: extra.messageId ?? "msg-p3-ready", tokens_out: 20 }, parts: [{ type: "text", text: "STATUS: ready\nFILES: none" }] }],
+  ...extra,
+})
+
+test("P3-A 执行权门两条入口同判且 observe 不降级；同片/相交拒绝、独立片推进", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_GATE_MODE: "observe", ROUTER_KIT_T_FILE_CLASH: "0" })
+  const kit = await boot()
+  try {
+    await inFreshCwd("p3-a-entries", P3_TABLE, async () => {
+      const parent = "p3-a-entries"
+      await p3Dispatch(kit, parent, 1, "rt-builder", "", "call-a1")
+      // 同片新尝试：preflight 与真门同判，observe 不降级
+      const input = { agent: "rt-builder", prompt: p3Prompt(1, "rt-builder") }
+      const pre = preflightOf(kit, parent, input)
+      assert.equal(pre.ok, false, "preflight 拒绝未证停的同片新尝试")
+      assert.match(pre.rejection, /执行权门/)
+      assert.throws(() => kit.toolBefore(p3Event(parent, 1, "rt-builder", "call-a2")), /执行权门/, "真门同判")
+      // 跨角色但同文件路径相交 -> 拒绝
+      assert.throws(() => kit.toolBefore(p3Event(parent, 3, "rt-scout", "call-a3")), /执行权门/, "跨角色路径相交拒绝")
+      // 不同文件独立片 -> 放行
+      assert.doesNotThrow(() => kit.toolBefore(p3Event(parent, 2, "rt-verify", "call-a4")), "独立片继续推进")
+      assert.equal(__inflightSnapshotForTest(parent).length, 2, "被拒的尝试未登记")
+      // 关闭开关后保持 3.6.1 行为：同片可再派
+      process.env.ROUTER_KIT_T_RECOVERY = "0"
+      assert.doesNotThrow(() => kit.toolBefore(p3Event(parent, 1, "rt-builder", "call-a5")))
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-A 同 child 合法续派沿用 attempt 与包装 sessionID；跨 Task / 未知续派拒绝", async () => {
+  const restore = withP3Env()
+  const kit = await boot()
+  try {
+    await inFreshCwd("p3-a-resume", P3_TABLE, async () => {
+      const parent = "p3-a-resume"
+      await p3Dispatch(kit, parent, 1, "rt-builder", "ses-p3-child", "call-r1")
+      // 续派同 child、同 Task、同修订：放行且不涨 attempt
+      const resume = p3Event(parent, 1, "rt-builder", "call-r2")
+      resume.input.sessionID = "ses-p3-child"
+      assert.doesNotThrow(() => kit.toolBefore(resume), "合法续派")
+      kit.toolAfter(resume)
+      const [afterResume] = __inflightSnapshotForTest(parent)
+      assert.equal(afterResume.attempt, 1, "续派沿用 attempt")
+      assert.equal(afterResume.childSessionID, "ses-p3-child", "包装保留 sessionID")
+      // 续派目标没绑定记录 -> 拒绝新建
+      const ghost = p3Event(parent, 2, "rt-verify", "call-r3")
+      ghost.input.sessionID = "ses-not-bound"
+      assert.throws(() => kit.toolBefore(ghost), /执行权门/)
+      // 同 child 借续派改到别的 Task -> 拒绝
+      const crossTask = p3Event(parent, 2, "rt-verify", "call-r4")
+      crossTask.input.sessionID = "ses-p3-child"
+      assert.throws(() => kit.toolBefore(crossTask), /执行权门/)
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-C 裸 idle / 空回执 / background 未清不解锁执行权；两次 TTL 仍保留证据", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0" })
+  const kit = await boot()
+  try {
+    await inFreshCwd("p3-c-bare", P3_TABLE, async () => {
+      const parent = "p3-c-bare"
+      const idle = (await import("../plugin/router-kit-t.js"))
+      await p3Dispatch(kit, parent, 1, "rt-builder", "ses-p3-bare", "call-b1")
+      // 裸 idle
+      kit.idle({ sessionID: "ses-p3-bare", background: [] })
+      let [rec] = __inflightSnapshotForTest(parent)
+      assert.equal(rec.stopConfirmed ?? false, false, "裸 idle 不证停")
+      assert.equal(rec.released ?? false, false, "裸 idle 不释放容量")
+      assert.throws(() => kit.toolBefore(p3Event(parent, 1, "rt-builder", "call-b2")), /执行权门/, "裸 idle 仍阻塞同 Task")
+      // background 仍含 child：不得提交
+      kit.idle({ sessionID: "ses-p3-bare", status: "completed", background: ["ses-p3-bare"], messages: p3Ready().messages })
+      ;[rec] = __inflightSnapshotForTest(parent)
+      assert.equal(rec.stopConfirmed ?? false, false, "background 未清不证停")
+      // 再派独立续派（新一轮）走空回执
+      await p3Dispatch(kit, parent, 2, "rt-verify", "ses-p3-empty", "call-b3")
+      kit.idle({ sessionID: "ses-p3-empty", status: "completed", background: [], messages: [{ info: { role: "assistant", id: "m-empty", tokens_out: 0 }, parts: [] }] })
+      const emptyRec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-p3-empty")
+      assert.equal(emptyRec.stopConfirmed ?? false, false, "空回执不证停")
+      assert.equal(emptyRec.released ?? false, false, "空回执不释放容量")
+      assert.throws(() => kit.toolBefore(p3Event(parent, 2, "rt-verify", "call-b4")), /执行权门|empty-reply/, "空回执仍阻塞同 Task")
+      // 两次 TTL：记录不被删（留证据与冲突占用）
+      for (let i = 0; i < 2; i += 1) {
+        __backdateInflightForTest(parent, 2 * 26 * 60 * 1000)
+        idle.__sweepInflightForTest()
+      }
+      const rows = __inflightSnapshotForTest(parent)
+      assert.equal(rows.length, 2, "未证停记录不因 TTL 删除")
+      assert.ok(rows.some((row) => row.childSessionID === "ses-p3-bare"))
+      assert.throws(() => kit.toolBefore(p3Event(parent, 3, "rt-scout", "call-b5")), /执行权门/, "超时后仍占冲突")
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-C 已证停后显式重试新建 attempt；旧未证停不得被 superseded 覆盖", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0" })
+  const kit = await boot()
+  try {
+    await inFreshCwd("p3-c-confirmed", P3_TABLE, async () => {
+      const parent = "p3-c-confirmed"
+      await p3Dispatch(kit, parent, 1, "rt-builder", "ses-p3-c1", "call-c1")
+      // 明确本轮终态 + 有内容 + 无 background 冲突 -> 证停释放
+      kit.idle(p3Ready({ sessionID: "ses-p3-c1" }))
+      let rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-p3-c1")
+      assert.equal(rec.stopConfirmed, true, "明确终态且无 background 冲突才证停")
+      assert.equal(rec.released, true, "证停释放容量与执行权")
+      // 显式重试：新 attempt=2，旧尝试保留为证据
+      await p3Dispatch(kit, parent, 1, "rt-builder", "ses-p3-c2", "call-c2")
+      const rows = __inflightSnapshotForTest(parent)
+      const second = rows.find((row) => row.childSessionID === "ses-p3-c2")
+      const first = rows.find((row) => row.childSessionID === "ses-p3-c1")
+      assert.equal(second.attempt, 2, "已证停再试新建 attempt+1")
+      assert.equal(first.superseded, true, "已证停旧尝试可标 superseded")
+      // 未证停尝试不得被新尝试覆盖：先让 second 停在未证停，手动派新尝试应被拒且不改写
+      kit.idle({ sessionID: "ses-p3-c2", background: [] })
+      assert.throws(() => kit.toolBefore(p3Event(parent, 1, "rt-builder", "call-c3")), /执行权门/)
+      const kept = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-p3-c2")
+      assert.equal(kept.superseded ?? false, false, "未证停旧尝试不得被 superseded")
+      assert.equal(kept.unknown, true, "裸 idle 保持 unknown")
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-C 取消真/假/异常/悬挂都先记响应，未证实保持 unknown；明确终态才释放", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "40" })
+  const sessions = [
+    { ...cancelChild("ses-p3-true", "p3-c-true", "rt-builder") },
+    { ...cancelChild("ses-p3-false", "p3-c-false", "rt-builder") },
+    { ...cancelChild("ses-p3-err", "p3-c-err", "rt-builder") },
+    { ...cancelChild("ses-p3-hang", "p3-c-hang", "rt-builder") },
+    { ...cancelChild("ses-p3-done", "p3-c-done", "rt-builder"), outcome: "cancelled" },
+  ]
+  const kit = await boot({ sessions, interrupt: { "ses-p3-false": false } })
+  try {
+    await inFreshCwd("p3-c-cancel", P3_TABLE, async () => {
+      const originalInterrupt = kit.ctx.session.interrupt
+      kit.ctx.session.interrupt = async ({ sessionID }) => {
+        if (sessionID === "ses-p3-err") throw new Error("transport broke")
+        if (sessionID === "ses-p3-hang") return new Promise(() => {})
+        return originalInterrupt({ sessionID })
+      }
+      const cases = [
+        ["p3-c-true", "ses-p3-true", true],
+        ["p3-c-false", "ses-p3-false", true],
+        ["p3-c-err", "ses-p3-err", true],
+        ["p3-c-hang", "ses-p3-hang", true],
+        ["p3-c-done", "ses-p3-done", true],
+      ]
+      for (const [parent, child, expectedUnknown] of cases) {
+        await p3Dispatch(kit, parent, 1, "rt-builder", child, `call-${child}`)
+        const result = JSON.parse((await kit.tool("router_cancel").execute({ sessions: [child] }, { sessionID: parent })).content)
+        const rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === child)
+        assert.ok(rec.cancelResponse && typeof rec.cancelResponse === "object", `${child}: 响应先记录`)
+        if (parent === "p3-c-done") {
+          assert.equal(rec.stopConfirmed, true, "宿主明确终态才证停")
+          assert.equal(rec.released, true, "明确终态且无 background 冲突才释放")
+          assert.deepEqual(result.cancelled, [child], "中断成功且已证停计入 cancelled")
+        } else {
+          assert.equal(rec.stopConfirmed ?? false, false, `${child}: 未证实不得单独确认停止`)
+          assert.equal(rec.unknown, expectedUnknown, `${child}: 保持 unknown`)
+          assert.equal(rec.released ?? false, false, `${child}: 未释放`)
+          assert.equal(result.running >= 1, true, `${child}: 仍计入运行/未确认`)
+        }
+      }
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-C 失联查询限时标 unknown 阻塞同文件、独立任务继续", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "30" })
+  const kit = await boot()
+  try {
+    await inFreshCwd("p3-c-lost", P3_TABLE, async () => {
+      const parent = "p3-c-lost"
+      // list 悬挂：after 无 child ID，恢复关联超时即标 unknown(query-timeout)，不无限等
+      kit.ctx.session.list = () => new Promise(() => {})
+      const pendingEvent = p3Event(parent, 1, "rt-builder", "call-lost")
+      kit.toolBefore(pendingEvent)
+      kit.toolAfter({ ...pendingEvent, output: "started" })
+      await waitFor(() => __inflightSnapshotForTest(parent).some((row) => row.unknown === true), { label: "lost query timeout" })
+      const [lost] = __inflightSnapshotForTest(parent)
+      assert.equal(lost.unknownReason, "query-timeout", "超时标 unknown 原因")
+      // 未证停仍阻塞同片与相交片
+      assert.throws(() => kit.toolBefore(p3Event(parent, 1, "rt-builder", "call-lost2")), /执行权门/)
+      assert.throws(() => kit.toolBefore(p3Event(parent, 3, "rt-scout", "call-lost3")), /执行权门/)
+      // 不冲突任务继续
+      assert.doesNotThrow(() => kit.toolBefore(p3Event(parent, 2, "rt-verify", "call-lost4")), "独立片继续")
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-C 自动修复不续跑未证停 / 无 taskKey / 作废任务", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0" })
+  const resumed = []
+  const events = []
+  let deliver
+  const iterable = {
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        if (!events.length) await new Promise((resolve) => { deliver = resolve })
+        while (events.length) {
+          const event = events.shift()
+          if (event === null) return
+          yield event
+        }
+      }
+    },
+  }
+  const emit = (event) => { events.push(event); const wake = deliver; deliver = null; wake?.() }
+  const kit = await boot({ event: { subscribe: async () => iterable } })
+  const originalPrompt = kit.ctx.session.prompt
+  kit.ctx.session.prompt = async (payload) => { resumed.push(payload) }
+  try {
+    await inFreshCwd("p3-c-repair", P3_TABLE, async () => {
+      const parent = "p3-c-repair"
+      await p3Dispatch(kit, parent, 1, "rt-builder", "ses-p3-repair", "call-rp1")
+      // 已绑定有 taskKey 但未证停：不自动续跑
+      emit({ data: { sessionID: "ses-p3-repair", error: { type: "provider.transport", message: "ECONNRESET" } } })
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      // 没有任何记录的未关联 child：不自动续跑
+      emit({ data: { sessionID: "ses-p3-orphan", error: { type: "provider.transport", message: "ECONNRESET" } } })
+      await new Promise((resolve) => setTimeout(resolve, 40))
+      assert.equal(resumed.filter((payload) => payload.sessionID === "ses-p3-repair").length, 0, "未证停不续跑")
+      assert.equal(resumed.filter((payload) => payload.sessionID === "ses-p3-orphan").length, 0, "未关联不续跑")
+      // 已证停的关联任务仍允许修复（恢复模式不扩大也不无故阻断正例）
+      kit.idle(p3Ready({ sessionID: "ses-p3-repair" }))
+      emit({ data: { sessionID: "ses-p3-repair", error: { type: "provider.transport", message: "ECONNRESET" } } })
+      await waitFor(() => resumed.some((payload) => payload.sessionID === "ses-p3-repair"), { label: "confirmed repair resume" })
+      emit(null)
+    })
+  } finally {
+    emit(null)
+    restore()
+  }
+})
+
+const p3Fresh = async (name, todoLines, fn) => {
+  const dir = mkdtempSync(join(tmpdir(), `rkt-p3-${name}-`))
+  mkdirSync(join(dir, ".router"), { recursive: true })
+  if (todoLines !== undefined) writeFileSync(join(dir, ".router", "todo.md"), todoLines === "" ? "" : todoLines.join(String.fromCharCode(10)) + String.fromCharCode(10))
+  const previous = process.cwd()
+  process.chdir(dir)
+  try { return await fn({ dir }) } finally { process.chdir(previous); try { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }) } catch {} }
+}
+/* --- 阶段 3 #23：重启对账、修订隔离与反例记录（P3-B / P3-D） ---------------------------------- */
+const P3B_TABLE = planned([
+  TODO_HEADER, TODO_SEP,
+  todoRow(1, "改门", "rt-builder", "plugin/router-kit-t.js", "B1"),
+  todoRow(2, "补测", "rt-builder", "test/router-kit-t.test.mjs", "B1"),
+  todoRow(3, "独立", "rt-verify", "docs/out.md", "B2"),
+])
+
+test("P3-B 重启对账：保守拒写→无网络预热后异步对账；强关联/缺绑定 unknown/无观测提示；不误绑、不猜时间窗；超时后巡检恢复；投影一致", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "30" })
+  try {
+    await p3Fresh("p3-b-restart", P3B_TABLE, async ({ dir }) => {
+      const parent = "p3-b-restart"
+      const ledgerText = readFileSync(join(dir, ".router", "todo.md"), "utf8")
+      const sessionLedger = join(dir, ".router", "sessions", parent, "todo.md")
+      mkdirSync(dirname(sessionLedger), { recursive: true })
+      writeFileSync(sessionLedger, ledgerText)
+      // 旧账本与旧进度：实验开启时 setup/巡检不得删除。
+      const old = new Date(Date.now() - 400 * 24 * 3600 * 1000)
+      utimesSync(sessionLedger, old, old)
+
+      const rows = [
+        { id: "ses-b-ambig1", parentID: parent, agent: "rt-builder", prompt: "普通派活，没有任何片号标记", time: { created: 1000 } },
+        { id: "ses-b-ambig2", parentID: parent, agent: "rt-builder", prompt: "", time: { created: 2000 } },
+        { id: "ses-b-strong", parentID: parent, agent: "rt-builder", prompt: "#1 第1片\n可改文件：plugin/router-kit-t.js", time: { created: 3000 } },
+        { id: "ses-b-other", parentID: "p3-b-elsewhere", agent: "rt-builder", prompt: "#1 第1片", time: { created: 4000 } },
+      ]
+      const kit = await boot({ sessions: rows })
+      const listCalls = []
+      let hanging = true
+      let release
+      const normalList = (query = {}) => {
+        if (!query.cursor) return { data: rows.slice(0, 2), cursor: { next: "page2" } }
+        return { data: rows.slice(2) }
+      }
+      kit.ctx.session.list = async (query = {}) => {
+        listCalls.push(query)
+        if (hanging && !query.cursor) return new Promise((resolve) => { release = () => resolve(normalList(query)) })
+        return normalList(query)
+      }
+      // setup 不联网：未触发 prompt 前 list 一次都不调。
+      assert.equal(listCalls.length, 0, "setup 不联网不调 session.list")
+      // 首次真门在旧账本尚未核对时保守拒写。
+      assert.throws(() => kit.toolBefore(p3Event(parent, 3, "rt-verify", "call-b-gate")), /重启后旧账本.*尚未完成对账/, "未对账保守拒写")
+      // 预检 / 快照只读不触发对账写。
+      const pre = preflightOf(kit, parent, { agent: "rt-verify", prompt: p3Prompt(3, "rt-verify") })
+      assert.equal(pre.ok, false)
+      assert.match(pre.rejection, /尚未完成对账/)
+      const beforeSnap = await rpcOf(kit).handlers.getSessionStatus({ sessionID: parent })
+      assert.equal(listCalls.length, 0, "预检/快照不触发 list")
+      assert.equal(__inflightSnapshotForTest(parent).length, 0, "快照不写 inflight")
+      const beforeInflight = JSON.parse((await kit.tool("router_inflight").execute({}, { sessionID: parent })).content)
+      assert.equal(beforeInflight.count, 0, "router_inflight 只读")
+      assert.ok(beforeSnap && typeof beforeSnap === "object")
+
+      // 父会话 prompt 预热后异步对账：同 owner+父 去重（两次 say 只发起一次 list 链）。
+      void kit.say(parent, "开始")
+      void kit.say(parent, "再来一次")
+      await waitFor(() => listCalls.length === 1, { label: "dedupe reconcile start" })
+      assert.equal(listCalls.length, 1, "owner+父去重只发起一次对账")
+      // 查询超时：失败后仍保持保守拒写，不得把空/超时当停止。
+      await waitFor(() => true, { label: "noop" })
+      await new Promise((resolve) => setTimeout(resolve, 80))
+      assert.throws(() => kit.toolBefore(p3Event(parent, 3, "rt-verify", "call-b-timeout")), /重启后旧账本.*尚未完成对账/, "查询超时仍保守拒写")
+      // 恢复查询后 60s 巡检重查（补对账）并再次分页对账。
+      hanging = false
+      __sweepInflightForTest(parent)
+      await waitFor(() => __inflightSnapshotForTest(parent).some((row) => row.childSessionID === "ses-b-strong"), { label: "restart reconcile restored" })
+      await waitFor(() => listCalls.length >= 3, { label: "paginated list" })
+      assert.ok(ledgerText.length > 0)
+      // 旧账本不被 setup 巡检删除。
+      assert.equal(existsSync(sessionLedger), true, "恢复开启时暂缓清理旧账本")
+      const snap = __inflightSnapshotForTest(parent)
+      const strong = snap.find((row) => row.childSessionID === "ses-b-strong")
+      assert.ok(strong, "强关联 child 恢复")
+      assert.equal(strong.taskKey, "1:1", "强关联按显式片号绑定正确任务")
+      assert.equal(strong.unknown, true, "无宿主终态证据保持 unknown，不误报完成")
+      assert.equal(strong.unknownReason, "restart-restored")
+      assert.equal(strong.stopConfirmed ?? false, false, "不猜停止")
+      assert.deepEqual(strong.rowPaths, ["plugin/router-kit-t.js"], "恢复范围来自账本行")
+      // 两个同角色候选缺显式标记：保留无 taskKey 的 unknown，不误绑 #2。
+      for (const id of ["ses-b-ambig1", "ses-b-ambig2"]) {
+        const rec = snap.find((row) => row.childSessionID === id)
+        assert.ok(rec, `${id} 保留 unknown`)
+        assert.equal(rec.unknown, true)
+        assert.equal(rec.unknownReason, "restart-unbound")
+        assert.equal(rec.taskKey, "", "缺绑定保留无 taskKey")
+        assert.deepEqual(rec.rowPaths, [], "范围未知")
+      }
+      assert.equal(snap.some((row) => row.taskKey === "1:2" && row.childSessionID), false, "两同角色候选不误绑 #2")
+      // 旧表无观测（#2 无任何匹配 / 空列表不算停止）：保留 unknown 并留人工核对原因。
+      const unobserved = snap.filter((row) => row.unknownReason === "restart-unobserved")
+      assert.ok(unobserved.some((row) => row.taskKey === "1:2"), "无观测旧行保留 unknown")
+      assert.ok(unobserved.every((row) => row.stopConfirmed === false), "无观测不当作已停止")
+      // 范围未知/冲突阻塞写；独立且不相交仍因未知范围被阻断。
+      assert.throws(() => kit.toolBefore(p3Event(parent, 3, "rt-verify", "call-b-after")), /执行权门/, "恢复后未证停仍阻塞")
+      // router_inflight 与 getSessionStatus 投影一致。
+      const rpc = rpcOf(kit).handlers
+      const listing = JSON.parse((await kit.tool("router_inflight").execute({}, { sessionID: parent })).content)
+      const snapRpc = await rpc.getSessionStatus({ sessionID: parent })
+      const listedStrong = listing.inflight.find((row) => row.childSessionID === "ses-b-strong")
+      assert.ok(listedStrong, "router_inflight 投影恢复记录")
+      assert.equal(listedStrong.taskKey, "1:1")
+      const rpcStrong = snapRpc.tasks.find((task) => task.taskKey === "1:1" && task.childID === "ses-b-strong")
+      assert.ok(rpcStrong, "getSessionStatus 投影出恢复任务")
+      assert.equal(rpcStrong.dispatchState, listedStrong.state, "两投影 dispatchState 一致")
+      assert.equal(rpcStrong.taskState, "running", "未证停任务保持 running，不误报 Run 完成")
+      assert.notEqual(snapRpc.tasks.some((task) => task.taskKey === "1:2" && task.childID === "ses-b-ambig1"), true)
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-B 空列表不当停止；墙钟回拨不猜时间窗；独立 ESM 实例复核重启对账与投影", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "40" })
+  try {
+    await p3Fresh("p3-b-empty", planned([TODO_HEADER, TODO_SEP, todoRow(1, "改门", "rt-builder", "plugin/router-kit-t.js", "B1")]), async ({ dir }) => {
+      const parent = "p3-b-empty"
+      const ledgerText = readFileSync(join(dir, ".router", "todo.md"), "utf8")
+      const sessionLedger = join(dir, ".router", "sessions", parent, "todo.md")
+      mkdirSync(dirname(sessionLedger), { recursive: true })
+      writeFileSync(sessionLedger, ledgerText)
+      const kit = await boot({ sessions: [] })
+      kit.ctx.session.list = async () => ({ data: [] })
+      // 空列表：不得当作已停止；旧行保持 unknown 并提示人工核对。
+      void kit.say(parent, "继续")
+      await waitFor(() => __inflightSnapshotForTest(parent).length > 0, { label: "empty list reconcile" })
+      const rows = __inflightSnapshotForTest(parent)
+      assert.equal(rows.every((row) => row.unknown === true && row.stopConfirmed === false), true, "空列表不当停止")
+      assert.ok(rows.some((row) => row.unknownReason === "restart-unobserved" && row.taskKey === "1:1"))
+      const snap = await rpcOf(kit).handlers.getSessionStatus({ sessionID: parent })
+      assert.notEqual(snap.runState ?? snap.tasks?.every((task) => task.taskState === "succeeded"), true, "不误报 Run 完成")
+    })
+
+    await p3Fresh("p3-b-esm", planned([TODO_HEADER, TODO_SEP, todoRow(1, "改门", "rt-builder", "plugin/router-kit-t.js", "B1")]), async ({ dir }) => {
+      const parent = "p3-b-esm"
+      const ledgerText = readFileSync(join(dir, ".router", "todo.md"), "utf8")
+      const sessionLedger = join(dir, ".router", "sessions", parent, "todo.md")
+      mkdirSync(dirname(sessionLedger), { recursive: true })
+      writeFileSync(sessionLedger, ledgerText)
+      // 独立 ESM 实例（不同模块实例）复核：墙钟回拨/极旧 created 不参与猜代次，只按显式强关联恢复。
+      const fresh = await import(`../plugin/router-kit-t.js?p3b-independent=${Date.now()}`)
+      const sessions = [
+        { id: "ses-esm-strong", parentID: parent, agent: "rt-builder", prompt: "#1 第1片\n可改文件：plugin/router-kit-t.js", time: { created: 1 } },
+        { id: "ses-esm-other", parentID: parent, agent: "rt-builder", prompt: "", time: { created: Date.now() + 9999999 } },
+      ]
+      const kit = await boot({ plugin: fresh.default, sessions })
+      kit.ctx.session.list = async () => ({ data: sessions })
+      void kit.say(parent, "启动")
+      await waitFor(() => kit.ctx && true, { label: "noop" })
+      const rpc = rpcOf(kit).handlers
+      await waitFor(async () => {
+        const snap = await rpc.getSessionStatus({ sessionID: parent })
+        return snap.tasks.some((task) => task.taskKey === "1:1" && task.childID === "ses-esm-strong")
+      }, { label: "independent esm reconcile" })
+      const status = await rpc.getSessionStatus({ sessionID: parent })
+      const strongTask = status.tasks.find((task) => task.taskKey === "1:1" && task.childID === "ses-esm-strong")
+      assert.ok(strongTask, "独立 ESM 实例按强关联恢复（不看时间窗）")
+      assert.equal(strongTask.taskState, "running", "未证停保持 running")
+      // 未绑定 child 不误绑到 #1，作为无 taskKey unknown 保留。
+      assert.equal(status.tasks.some((task) => task.childID === "ses-esm-other" && task.taskKey === "1:1"), false, "不误绑同角色另一 child")
+      const listing = JSON.parse((await kit.tool("router_inflight").execute({}, { sessionID: parent })).content)
+      const bound = listing.inflight.find((row) => row.childSessionID === "ses-esm-strong")
+      assert.ok(bound)
+      assert.equal(bound.taskKey, strongTask.taskKey)
+      assert.equal(bound.state, strongTask.dispatchState)
+      const unboundRow = listing.inflight.find((row) => row.childSessionID === "ses-esm-other")
+      assert.ok(unboundRow, "缺绑定 child 保留 unknown 证据行")
+      assert.equal(unboundRow.taskKey, "")
+      assert.equal(unboundRow.unknown, true)
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-D 修订：旧片作废禁派、在飞旧片一次取消、替代片等证停、独立片继续；迟到旧结果不勾新账/不通知", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "40" })
+  try {
+    await p3Fresh("p3-d-revision", P3B_TABLE, async ({ dir }) => {
+      const parent = "p3-d-revision"
+      let interrupts = 0
+      const kit = await boot()
+      const originalInterrupt = kit.ctx.session.interrupt
+      kit.ctx.session.interrupt = async (payload) => { interrupts += 1; return originalInterrupt(payload) }
+      // 先派旧片 #1（已绑定 child）。
+      await p3Dispatch(kit, parent, 1, "rt-builder", "ses-d-old", "call-d1")
+      // 修订账本：旧片名加 [作废:r1]，新增唯一片号 #4 [修订:r2:替代#1]；#3 独立片不动。
+      const revised = planned([
+        TODO_HEADER, TODO_SEP,
+        todoRow(1, "改门 [作废:r1]", "rt-builder", "plugin/router-kit-t.js", "B1"),
+        todoRow(2, "补测", "rt-builder", "test/router-kit-t.test.mjs", "B1"),
+        todoRow(3, "独立", "rt-verify", "docs/out.md", "B2"),
+        todoRow(4, "改门 v2 [修订:r2:替代#1]", "rt-builder", "plugin/router-kit-t.js", "B2"),
+      ]).join("\n") + "\n"
+      const sessionLedger = join(dir, ".router", "sessions", parent, "todo.md")
+      mkdirSync(dirname(sessionLedger), { recursive: true })
+      writeFileSync(sessionLedger, revised)
+      // 触发修订（prompt 钩子）：已绑定旧片请求取消一次（interrupt），保持 unknown 未证停。
+      await kit.say(parent, "修订后检查")
+      await waitFor(() => __inflightSnapshotForTest(parent).some((row) => row.childSessionID === "ses-d-old" && row.cancelRequested === true), { label: "revision cancel requested" })
+      await waitFor(() => __inflightSnapshotForTest(parent).some((row) => row.childSessionID === "ses-d-old" && row.cancelResponse != null), { label: "revision cancel response recorded" })
+      assert.equal(interrupts, 1, "revision interrupt once")
+      let old = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-d-old")
+      assert.equal(old.revisionVoided, true, "旧片记录标记修订作废")
+      assert.equal(old.unknown, true)
+      assert.equal(old.stopConfirmed ?? false, false, "interrupt 响应不单独确认停止")
+      assert.ok(old.cancelResponse && old.cancelResponse.interrupted === true, "先记录取消响应")
+      // 再次门/独立片触发：不重复请求取消。
+      assert.throws(() => kit.toolBefore(p3Event(parent, 1, "rt-builder", "call-d2")), /修订已作废/, "旧片禁派")
+      assert.throws(() => kit.toolBefore({ ...p3Event(parent, 4, "rt-builder", "call-d3") }), /等待旧片 #1 尝试证停/, "替代片等旧尝试证停")
+      assert.equal(interrupts, 1, "取消只请求一次")
+      // 独立片继续（范围不相交）。
+      assert.doesNotThrow(() => kit.toolBefore(p3Event(parent, 3, "rt-verify", "call-d4")), "独立片继续推进")
+      assert.equal(interrupts, 1, "独立片不重复请求取消")
+      // 迟到旧结果：显式成功 idle 只留旧记录，不勾新账、不混写进度、不发新通知。
+      const noticesBefore = kit.syntheticCalls.length
+      kit.idle(p3Ready({ sessionID: "ses-d-old" }))
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      const ledgerAfter = readFileSync(sessionLedger, "utf8")
+      assert.equal(/改门 v2[^\n]*✅|\[x\]/.test(ledgerAfter), false, "旧结果不勾新账 #4")
+      assert.equal(kit.syntheticCalls.slice(noticesBefore).some((call) => String(call?.text ?? "").includes("改门")), false, "旧片迟到不发新通知")
+      old = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-d-old")
+      assert.equal(old.revisionVoided, true, "旧记录保留证据")
+      assert.equal(old.completeState, "ready", "旧结果仅留旧记录")
+      // 旧尝试证停后替代片才可派。
+      await waitFor(() => __inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-d-old")?.stopConfirmed === true, { label: "old confirmed stopped" })
+      assert.doesNotThrow(() => kit.toolBefore(p3Event(parent, 4, "rt-builder", "call-d5")), "旧尝试证停后替代片可派")
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-D 无标记 rowIntent 变化只冻结核对，不猜修订；未绑定旧片保留 unknown", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "30" })
+  try {
+    await p3Fresh("p3-d-freeze", planned([TODO_HEADER, TODO_SEP, todoRow(1, "改门", "rt-builder", "plugin/router-kit-t.js", "B1")]), async ({ dir }) => {
+      const parent = "p3-d-freeze"
+      const sessions = [{ ...cancelChild("ses-d-freeze", parent, "rt-builder") }]
+      const kit = await boot({ sessions })
+      await p3Dispatch(kit, parent, 1, "rt-builder", "ses-d-freeze", "call-f1")
+      // lookup get 成功、verify get 超时 -> unknown(query-timeout)
+      const realGet = kit.ctx.session.get
+      let getCalls = 0
+      kit.ctx.session.get = async (payload) => {
+        getCalls += 1
+        if (getCalls === 1) return realGet(payload)
+        return new Promise(() => {})
+      }
+      await kit.tool("router_cancel").execute({ sessions: ["ses-d-freeze"] }, { sessionID: parent })
+      let rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-d-freeze")
+      assert.equal(rec.unknown, true)
+      assert.equal(rec.unknownReason, "query-timeout")
+      // 无标记地改动账本行（同一片号、无 [作废]/[修订] 标记）。
+      const sessionLedger = join(dir, ".router", "sessions", parent, "todo.md")
+      mkdirSync(dirname(sessionLedger), { recursive: true })
+      writeFileSync(sessionLedger, planned([TODO_HEADER, TODO_SEP, todoRow(1, "改门（措辞变了）", "rt-builder", "plugin/router-kit-t.js", "B1")]).join("\n") + "\n")
+      // 查询恢复且宿主给明确终态：仍不得靠猜修订来核对/证停。
+      kit.ctx.session.get = async ({ sessionID }) => {
+        const base = await realGet({ sessionID })
+        return { ...base, outcome: "completed" }
+      }
+      await kit.tool("router_cancel").execute({ sessions: ["ses-d-freeze"] }, { sessionID: parent })
+      rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-d-freeze")
+      assert.equal(rec.reconcileFrozen, true, "无标记变化只冻结核对")
+      assert.equal(rec.unknown, true, "保持 unknown，不猜修订")
+      assert.equal(rec.stopConfirmed ?? false, false, "冻结时不确认停止")
+
+      // 未绑定旧片（账本修订但无对应 inflight）：保留 unknown 占位，替代片被阻塞。
+      const parent2 = "p3-d-unbound"
+      await p3Fresh("p3-d-unbound", P3B_TABLE, async ({ dir: dir2 }) => {
+        const kit2 = await boot()
+        const revised = planned([
+          TODO_HEADER, TODO_SEP,
+          todoRow(1, "改门 [作废:r1]", "rt-builder", "plugin/router-kit-t.js", "B1"),
+          todoRow(2, "补测", "rt-builder", "test/router-kit-t.test.mjs", "B1"),
+          todoRow(3, "独立", "rt-verify", "docs/out.md", "B2"),
+          todoRow(4, "改门 v2 [修订:r2:替代#1]", "rt-builder", "plugin/router-kit-t.js", "B2"),
+        ]).join("\n") + "\n"
+        const ledger2 = join(dir2, ".router", "sessions", parent2, "todo.md")
+        mkdirSync(dirname(ledger2), { recursive: true })
+        writeFileSync(ledger2, revised)
+        await kit2.say(parent2, "检查修订")
+        await waitFor(() => __inflightSnapshotForTest(parent2).some((row) => row.unknownReason === "revision-unbound"), { label: "revision unbound placeholder" })
+        const unbound = __inflightSnapshotForTest(parent2).find((row) => row.unknownReason === "revision-unbound")
+        assert.equal(unbound.sliceId, "1")
+        assert.equal(unbound.taskKey, "1:1")
+        assert.equal(unbound.unknown, true)
+        assert.throws(() => kit2.toolBefore(p3Event(parent2, 4, "rt-builder", "call-u2")), /等待旧片 #1 尝试证停/, "未绑定旧片保留 unknown 且替代片等待")
+      })
+      assert.ok(dir.length > 0)
+    })
+  } finally {
+    restore()
+  }
+})
+
+/* --- 阶段 3 #25：修 #24 条款 3/5（严格开关、终态 background 冲突不释放） ------------------------- */
+test("P3-fix5 开关严格等于 \"1\"：带空白值不启用（3.6.1 同 Task 预检/派发放行），仅精确 \"1\" 启用执行权门", async () => {
+  const restore = withP3Env()
+  try {
+    for (const value of [" 1 ", "1 ", "\t1"]) {
+      process.env.ROUTER_KIT_T_RECOVERY = value
+      __resetForTest()
+      const kit = await boot()
+      const label = Buffer.from(value).toString("hex")
+      await inFreshCwd(`p3-fix5-switch-${label}`, P3_TABLE, async () => {
+        const parent = `p3-fix5-switch-${label}`
+        await p3Dispatch(kit, parent, 1, "rt-builder", `ses-fix5-sw-${label}`, `call-sw1-${label}`)
+        const pre = preflightOf(kit, parent, { agent: "rt-builder", prompt: p3Prompt(1, "rt-builder") })
+        assert.equal(pre.ok, true, `ROUTER_KIT_T_RECOVERY=${JSON.stringify(value)} 不启用：同 Task 预检放行`)
+        assert.doesNotThrow(() => kit.toolBefore(p3Event(parent, 1, "rt-builder", `call-sw2-${label}`)), `ROUTER_KIT_T_RECOVERY=${JSON.stringify(value)}：保持 3.6.1 同 Task 放行`)
+      })
+    }
+    process.env.ROUTER_KIT_T_RECOVERY = "1"
+    __resetForTest()
+    const kit = await boot()
+    await inFreshCwd("p3-fix5-switch-on", P3_TABLE, async () => {
+      const parent = "p3-fix5-switch-on"
+      await p3Dispatch(kit, parent, 1, "rt-builder", "ses-fix5-sw-on", "call-sw-on1")
+      const pre = preflightOf(kit, parent, { agent: "rt-builder", prompt: p3Prompt(1, "rt-builder") })
+      assert.equal(pre.ok, false, "精确 \"1\" 启用：同 Task 预检拒绝")
+      assert.match(pre.rejection, /执行权门/)
+      assert.throws(() => kit.toolBefore(p3Event(parent, 1, "rt-builder", "call-sw-on2")), /执行权门/, "精确 \"1\" 启用：同 Task 派发拒绝")
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-fix5 取消终态但 background 仍含 child：不确认停止/不释放、不计 cancelled", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "40" })
+  const parent = "p3-fix5-cancel-bg"
+  const child = "ses-fix5-cancel-bg"
+  const kit = await boot({ sessions: [{ ...cancelChild(child, parent, "rt-builder"), outcome: "cancelled", background: [child] }] })
+  try {
+    await inFreshCwd("p3-fix5-cancel-bg", P3_TABLE, async () => {
+      await p3Dispatch(kit, parent, 1, "rt-builder", child, "call-cbg1")
+      const result = JSON.parse((await kit.tool("router_cancel").execute({ sessions: [child] }, { sessionID: parent })).content)
+      const rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === child)
+      assert.ok(rec, "记录保留")
+      assert.equal(rec.backgroundBlocked, true, "终态 background 冲突留证")
+      assert.equal(rec.stopConfirmed ?? false, false, "终态带 background 不证停")
+      assert.equal(rec.released ?? false, false, "不释放容量/执行权")
+      assert.equal(rec.unknown, true, "保持 unknown")
+      assert.equal(result.cancelled.includes(child), false, "未确认不列入 cancelled")
+      assert.equal(result.alreadyFinished ?? 0, 0, "未确认不列入 alreadyFinished")
+      assert.equal(result.running >= 1, true, "未确认只计 running")
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-fix5 idle 先报 background 冲突后，取消即便拿到终态也不释放、不列入 cancelled", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "40" })
+  const parent = "p3-fix5-idle-bg"
+  const child = "ses-fix5-idle-bg"
+  const kit = await boot({ sessions: [{ ...cancelChild(child, parent, "rt-builder"), outcome: "cancelled" }] })
+  try {
+    await inFreshCwd("p3-fix5-idle-bg", P3_TABLE, async () => {
+      await p3Dispatch(kit, parent, 1, "rt-builder", child, "call-ibg1")
+      kit.idle({ sessionID: child, status: "completed", background: [child], messages: p3Ready().messages })
+      let rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === child)
+      assert.equal(rec.backgroundBlocked, true, "idle 报告 background 冲突留证")
+      assert.equal(rec.stopConfirmed ?? false, false, "idle 遇冲突不证停")
+      assert.equal(rec.released ?? false, false, "idle 遇冲突不释放")
+      const result = JSON.parse((await kit.tool("router_cancel").execute({ sessions: [child] }, { sessionID: parent })).content)
+      rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === child)
+      assert.equal(rec.unknown, true, "保持 unknown")
+      assert.equal(rec.stopConfirmed ?? false, false, "先前 background 冲突后终态仍不确认停止")
+      assert.equal(rec.released ?? false, false, "不释放")
+      assert.equal(result.cancelled.includes(child), false, "不列入 cancelled")
+      assert.equal(result.alreadyFinished ?? 0, 0, "不列入 alreadyFinished")
+      assert.equal(result.running >= 1, true, "只计 running")
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-fix5 对账路径：unknown 记录拿到终态但 background 仍含 child 不证停/不释放", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "40" })
+  const parent = "p3-fix5-reconcile-bg"
+  const child = "ses-fix5-reconcile-bg"
+  const kit = await boot({ sessions: [{ ...cancelChild(child, parent, "rt-builder") }] })
+  try {
+    await inFreshCwd("p3-fix5-reconcile-bg", P3_TABLE, async () => {
+      await p3Dispatch(kit, parent, 1, "rt-builder", child, "call-rbg1")
+      const realGet = kit.ctx.session.get
+      let getCalls = 0
+      kit.ctx.session.get = async (payload) => {
+        getCalls += 1
+        if (getCalls === 1) return realGet(payload)
+        return new Promise(() => {})
+      }
+      await kit.tool("router_cancel").execute({ sessions: [child] }, { sessionID: parent })
+      let rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === child)
+      assert.equal(rec.unknownReason, "query-timeout", "先落到 query-timeout unknown")
+      assert.equal(rec.backgroundBlocked ?? false, false)
+      kit.ctx.session.get = async ({ sessionID }) => {
+        const base = await realGet({ sessionID })
+        return { ...base, outcome: "cancelled", background: [child] }
+      }
+      const result = JSON.parse((await kit.tool("router_cancel").execute({ sessions: [child] }, { sessionID: parent })).content)
+      rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === child)
+      assert.equal(rec.backgroundBlocked, true, "对账遇 background 冲突留证")
+      assert.equal(rec.stopConfirmed ?? false, false, "对账不确认停止")
+      assert.equal(rec.released ?? false, false, "不释放")
+      assert.equal(rec.unknown, true, "保持 unknown")
+      assert.equal(result.cancelled.includes(child), false, "不列入 cancelled")
+      assert.equal(result.alreadyFinished ?? 0, 0)
+      assert.equal(result.running >= 1, true)
+    })
+  } finally {
+    restore()
+  }
+})
+
+test("P3-fix5 正例：无 background 冲突的取消终态仍确认停止并释放", async () => {
+  const restore = withP3Env({ ROUTER_KIT_T_MAX_PARALLEL: "0", ROUTER_KIT_T_RECOVERY_TIMEOUT_MS: "40" })
+  const parent = "p3-fix5-cancel-ok"
+  const child = "ses-fix5-cancel-ok"
+  const kit = await boot({ sessions: [{ ...cancelChild(child, parent, "rt-builder"), outcome: "cancelled" }] })
+  try {
+    await inFreshCwd("p3-fix5-cancel-ok", P3_TABLE, async () => {
+      await p3Dispatch(kit, parent, 1, "rt-builder", child, "call-cok1")
+      const result = JSON.parse((await kit.tool("router_cancel").execute({ sessions: [child] }, { sessionID: parent })).content)
+      const rec = __inflightSnapshotForTest(parent).find((row) => row.childSessionID === child)
+      assert.equal(rec.stopConfirmed, true, "无 background 冲突的终态确认停止")
+      assert.equal(rec.released, true, "确认后释放")
+      assert.equal(rec.unknown ?? false, false, "不保持 unknown")
+      assert.deepEqual(result.cancelled, [child], "确认停止计入 cancelled")
+    })
+  } finally {
+    restore()
+  }
+})

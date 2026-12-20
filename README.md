@@ -1,6 +1,6 @@
 # router-kit-t
 
-给 OpenCode 2.x 用的档位路由与编排插件包（当前版本 3.6.1）。
+给 OpenCode 2.x 用的档位路由与编排插件包（当前版本 3.6.2）。
 
 ## 快速开始
 
@@ -247,6 +247,10 @@ git status|diff|log|show|rev-parse|describe|branch|tag|ls-files|blame|shortlog|c
 | `ROUTER_KIT_T_SOFT_REJECT` | 开（`0` 关） | 仅 router 的 `shell` 和 `edit` / `write` / `patch` 门拒改写为 `ledger_ack` 回执；`0`、当前上下文未注册回执或事件缺少 `id` 时回退 `throw`；subagent 拒派走独立通路 |
 | `ROUTER_KIT_T_MAX_PARALLEL` | `4` | 在飞 worker 上限，见上文三级读取 |
 | `ROUTER_KIT_T_STALE_MS` | `900000`（15 分钟） | 单条在飞派活超过这个时长只告警一次，不打断 |
+| `ROUTER_KIT_T_RECOVERY` | 关（仅精确 `1` 启用） | 阶段 3 实验开关：执行权门、停止证据与容量分离、取消/失联保护、重启对账、需求修订；未设或非法值保持 3.6.1 行为；需同时 `ROUTER_KIT_T_GATE` 未关 |
+| `ROUTER_KIT_T_RECOVERY_TIMEOUT_MS` | `300` | 实验恢复路径的 list/get/interrupt 查询超时（毫秒）；仅实验开启时生效 |
+
+以上两项为阶段 3 实验能力，默认关闭；真实宿主故障注入尚未验证，不宣称默认恢复安全。
 
 ### 并行策略与同一文件的改法
 
