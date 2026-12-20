@@ -42,7 +42,7 @@
  * the switch keeps the old behaviour reachable without a redeploy.
  */
 
-const VERSION = "3.6.0"
+const VERSION = "3.6.1"
 
 /**
  * Env:
@@ -4058,17 +4058,8 @@ function snapshotBaseline(paths) {
   return map
 }
 
-/** 基线的键：优先调用标识（before/after 都有），没有就退回派活指纹（同一条 prompt 同一次派活）。 */
-function baselineDispatchKey(event) {
-  for (const candidate of [event?.id, event?.callID, event?.callId]) {
-    const id = typeof candidate === "string" ? candidate.trim() : ""
-    if (id) return id
-  }
-  return dispatchIdentity(event)
-}
-
 /** 派活放行后拍基线。任何失败只写一行日志：并发保护不该把一次派活弄失败。 */
-function rememberDispatchBaseline(ctx, event) {
+function rememberDispatchBaseline(ctx, event, key) {
   try {
     if (String(event?.tool ?? "") !== "subagent") return
     const promptText = dispatchPromptText(event)
@@ -4080,7 +4071,8 @@ function rememberDispatchBaseline(ctx, event) {
     // 与在飞记录比对，把"谁也在改同一文件"记下来，供拒写文案点名。
     const others = []
     const parentSessionID = String(event?.sessionID ?? "")
-    for (const record of inflight.values()) {
+    for (const [otherKey, record] of inflight) {
+      if (otherKey === key || record.owner !== ctx) continue
       if (record?.released === true) continue
       if (String(record?.parentSessionID ?? "") !== parentSessionID) continue
       for (const p of declared) {
@@ -4091,8 +4083,6 @@ function rememberDispatchBaseline(ctx, event) {
         }
       }
     }
-    const key = baselineDispatchKey(event)
-    if (!key) return
     // 同片重派时以最新的为准（覆盖），避免旧基线残留。
     dispatchBaselines.set(key, {
       paths: new Set(declared.map((p) => canonicalPath(p))),
@@ -5475,12 +5465,14 @@ function markTodoDoneForIdle(ctx, childSessionID, payload) {
   const record = inflight.get(childSessionID)
   if (!record || record.pending || record.released === true || !record.parentSessionID || !record.sliceId) return
   const base = gateBase(ctx, { sessionID: record.parentSessionID })
-  const path = todoPath(base, record.parentSessionID)
-  if (!path) return
   try {
-    const before = readFileSync(path, "utf8")
-    const after = __autoDoneTodoTextForTest(before, record.sliceId, true, "1")
-    if (after !== before) writeFileSync(path, after, "utf8")
+    const plan = readTodoPlan(base, record.parentSessionID)
+    if (!plan.ok || !record.rowIntent) return
+    const matches = plan.blocks.flatMap((block, i) => block.rows.flatMap((row, j) =>
+      todoRowId(row) === record.sliceId ? [{ row, key: taskKeyOf(i + 1, todoRowId(row), j) }] : []))
+    if (matches.length !== 1 || matches[0].key !== record.taskKey || JSON.stringify(matches[0].row) !== record.rowIntent) return
+    const after = __autoDoneTodoTextForTest(plan.text, record.sliceId, true, "1")
+    if (after !== plan.text) writeFileSync(plan.path, after, "utf8")
   } catch (error) {
     log(`auto done: ${message(error)} -- todo unchanged`)
   }
@@ -6600,8 +6592,8 @@ let sessionCtx = null
 let staleNotifier = null
 
 /** 默认的注入通道与 notifyRestart 同一个：`ctx.session.synthetic`，失败一律吞掉。 */
-async function sendStaleNotice(sessionID, text, owner = sessionCtx, { resume = false } = {}) {
-  statusByContext.get(owner)?.notice(sessionID, text)
+async function sendStaleNotice(sessionID, text, owner = sessionCtx, { resume = false, notices = [text] } = {}) {
+  for (const notice of notices) statusByContext.get(owner)?.notice(sessionID, notice)
   const send = typeof staleNotifier === "function" ? staleNotifier : null
   if (send) {
     await send(sessionID, text)
@@ -6677,7 +6669,7 @@ function staleMs() {
  * an id, and completing one completes one of them, which is all this needs to keep counting right.
  */
 function dispatchIdentity(event) {
-  for (const candidate of [event?.id, event?.callID, event?.callId, event?.messageID, event?.args?.callID, event?.input?.callID]) {
+  for (const candidate of [event?.callID, event?.callId, event?.args?.callID, event?.input?.callID, event?.id]) {
     const id = typeof candidate === "string" ? candidate.trim() : ""
     if (id) return `id:${id}`
   }
@@ -6851,6 +6843,7 @@ function locateRowPaths(locate) {
       id: todoRowId(row),
       name: String(row["片"] ?? "").replace(/[`*~]/g, "").replace(/\s+/g, " ").trim().slice(0, 40),
       ordinal: ordinal > 0 ? ordinal : 0,
+      intent: JSON.stringify(row),
       index: Number.isFinite(Number(memo?.located?.index)) ? Number(memo.located.index) : 0,
     }
   } catch {
@@ -6951,7 +6944,7 @@ function unfinishedDeps(row, plan) {
  * 唯一视图：Run 由父会话承担（不建实体），Task 来自账本行，Dispatch 来自 inflight 记录。
  * 只读；读表失败也返回结构（tasks 为空 + run.state 说明），永不抛。
  */
-function buildOrchestrationView(base, parentSessionID) {
+function buildOrchestrationView(base, parentSessionID, owner) {
   const runId = String(parentSessionID ?? "")
   const tasks = []
   const dispatches = []
@@ -6965,6 +6958,7 @@ function buildOrchestrationView(base, parentSessionID) {
   if (inflight instanceof Map) {
     for (const [key, record] of inflight) {
       if (!record || String(record.parentSessionID ?? "") !== runId) continue
+      if (owner && record.owner && record.owner !== owner) continue
       records.push({ key, record, state: dispatchState(record) })
     }
   }
@@ -6979,7 +6973,7 @@ function buildOrchestrationView(base, parentSessionID) {
       sliceId: String(item.record.sliceId ?? ""),
       agent: String(item.record.agent ?? ""),
       childSessionID: String(item.record.childSessionID ?? ""),
-      attempt: Number.isFinite(Number(item.record.attempt)) ? Number(item.record.attempt) : 1,
+      ...(Number.isInteger(item.record.attempt) && item.record.attempt > 0 ? { attempt: item.record.attempt } : {}),
       state: item.state,
       superseded: item.record.superseded === true,
       released: item.record.released === true,
@@ -6989,6 +6983,13 @@ function buildOrchestrationView(base, parentSessionID) {
       ageMs: inflightBudgetAgeMs(item.record, mono),
       pending: item.record.pending === true,
       lastReport: item.record.lastReport ?? null,
+      lastActivity: item.record.lastActivity,
+      lastTool: item.record.lastTool,
+      budgetMin: item.record.budgetMin,
+      canStop: !!owner && item.record.owner === owner && /^rt-/.test(item.record.agent) &&
+        !!item.record.childSessionID && !item.record.pending && !item.record.superseded &&
+        !item.record.released && item.record.completeState == null && item.record.lastReport !== "empty-reply" &&
+        item.state !== "cancel_confirmed",
       rowPaths: Array.isArray(item.record.rowPaths) ? item.record.rowPaths.slice() : [],
     })
     if (taskKey === "") continue
@@ -7001,7 +7002,8 @@ function buildOrchestrationView(base, parentSessionID) {
         const taskKey = taskKeyOf(blockIndex + 1, todoRowId(row), rowIndex)
         const own = byTaskKey.get(taskKey) ?? []
         // 同一 Task 的多次尝试：被取代的旧代次不参与状态（迟到回执不许改写新尝试）。
-        const current = own.filter((item) => !item.superseded)
+        const latest = Math.max(0, ...own.filter(item => !item.superseded).map(item => item.attempt ?? 0))
+        const current = own.filter((item) => !item.superseded && (item.attempt ?? 0) === latest)
         tasks.push({
           taskKey,
           blockOrdinal: blockIndex + 1,
@@ -7018,11 +7020,11 @@ function buildOrchestrationView(base, parentSessionID) {
     })
     for (const task of tasks) {
       const own = byTaskKey.get(task.taskKey) ?? []
-      const current = own.filter((item) => !item.superseded)
+      const current = own.filter((item) => task.dispatches.includes(item.key))
       const row = plan.blocks[task.blockOrdinal - 1]?.rows?.[task.rowIndex] ?? null
       const blockedBy = unfinishedDeps(row, plan)
       task.blockedBy = blockedBy
-      task.state = deriveTaskState(row, { header: plan.header, dispatches: current, blocked: blockedBy.length > 0 })
+      task.state = deriveTaskState(row, { header: plan.header, dispatches: current.map(item => item.state), blocked: blockedBy.length > 0 })
     }
   }
   const taskStates = tasks.map((task) => task.state)
@@ -7060,9 +7062,6 @@ function trackInflight(event, locate, ctx) {
   const parentSessionID = String(event?.sessionID ?? "")
   if (!parentSessionID) return
   statusByContext.get(ctx)?.changed(parentSessionID)
-  // 真派出的这一片：给它声明的文件拍基线，worker 写入时据此判"有没有被别人先改过"。
-  // 放在记录入表之前，避免把自己算成"另一片"。
-  if (ctx) rememberDispatchBaseline(ctx, event)
   const prompt = dispatchPromptText(event)
   const budget = parseBudgetMinutes(prompt)
   // 本片在表里那一行的可改文件 / 片号，留给撞文件门 A2（同 agent 在飞相交）。
@@ -7078,27 +7077,35 @@ function trackInflight(event, locate, ctx) {
   const resumeSessionID = String(event?.input?.sessionID ?? event?.args?.sessionID ?? "").trim()
   if (resumeSessionID.startsWith("ses") && resumeSessionID !== parentSessionID) {
     const existing = inflight.get(resumeSessionID)
+    if (existing && (existing.owner !== ctx || existing.parentSessionID !== parentSessionID ||
+      (taskKey && existing.taskKey && existing.taskKey !== taskKey) || existing.superseded || existing.unknown)) return
+    if (existing?.callId === callId && callId.startsWith("id:")) return
+    if (ctx) rememberDispatchBaseline(ctx, event, resumeSessionID)
     // 续派同一条子会话：同一个尝试，不涨代次（它本来就是那次派活的延续）。
     const attempt = Number(existing?.attempt) > 0 ? Number(existing.attempt) : nextTaskAttempt(parentSessionID, taskKey || `child:${resumeSessionID}`)
+    const noticeLineage = existing ? (existing.noticeLineage ??= Symbol()) : undefined
     const refreshed = {
       childSessionID: resumeSessionID, parentSessionID, owner:ctx,
       agent: String(event?.input?.agent ?? event?.args?.agent ?? ""),
       slice, at: now, startedAt: now, atMono: mono, startedMono: mono,
       id: callId, callId, budgetMin: budget.ok ? budget.minutes : null,
       progressPath: progressPathOf(prompt), notifiedStale: false, notifiedIdle: false, notifiedComplete: false, completeState: null, finalOutcome: null, pending: false,
-      rowPaths: located.paths, sliceId: located.id, progressFile: null, lastReport: null, released: false, releasedMono: null,
+      rowPaths: located.paths, sliceId: located.id, rowIntent: located.intent, progressFile: null, lastReport: null, released: false, releasedMono: null,
       taskKey: taskKey || String(existing?.taskKey ?? ""), attempt, unknown: false, superseded: false,
       cancelRequested: false, cancelConfirmed: false,
+      resumed: true, priorIdleAssistant: existing?.idleAssistant ?? existing?.priorIdleAssistant,
+      idleMessageIDs: existing?.idleMessageIDs ? new Set(existing.idleMessageIDs) : undefined,
+      roundMessageIDs: new Set(), noticeLineage,
     }
-    if (existing) Object.assign(existing, refreshed)
-    else inflight.set(resumeSessionID, refreshed)
+    // Object identity is the round token: context from the previous round cannot commit.
+    inflight.set(resumeSessionID, refreshed)
     return
   }
   // 新尝试：同一 Task 的旧代次标 superseded（迟到 / 重复回执不许改写新 attempt）。
   const attempt = nextTaskAttempt(parentSessionID, taskKey || `call:${callId}`)
   if (taskKey !== "") {
     for (const record of inflight.values()) {
-      if (!record || String(record.parentSessionID ?? "") !== parentSessionID) continue
+      if (!record || record.owner !== ctx || String(record.parentSessionID ?? "") !== parentSessionID) continue
       if (String(record.taskKey ?? "") !== taskKey) continue
       if (record.superseded === true) continue
       record.superseded = true
@@ -7108,6 +7115,8 @@ function trackInflight(event, locate, ctx) {
   // 同一条消息里指纹相同的两片会撞 id：撞了就加序号，各占一条记录。
   let key = `pending:${callId}`
   for (let n = 2; inflight.has(key); n += 1) key = `pending:${callId}#${n}`
+  dispatchBaselines.delete(key)
+  if (ctx) rememberDispatchBaseline(ctx, event, key)
   inflight.set(key, {
     owner:ctx,
     childSessionID: "",
@@ -7133,6 +7142,7 @@ function trackInflight(event, locate, ctx) {
     // 本片的可改文件与片号：撞文件门 A2 用（pending 也算"在飞"）。
     rowPaths: located.paths,
     sliceId: located.id,
+    rowIntent: located.intent,
     // 阶段 1：唯一视图用的任务身份与代次；unknown 只由判死/取消未确认置位。
     taskKey,
     attempt,
@@ -7148,42 +7158,40 @@ function trackInflight(event, locate, ctx) {
  * Returns the record when it was completed, `null` when there was nothing to complete or no
  * session id came back (the placeholder then stays and ages out on its dead line).
  */
-function completeInflight(event) {
+function bindInflightChild(key, record, child) {
+  if (inflight.get(key) !== record || !record.pending || record.superseded || record.unknown || !child ||
+    child === record.parentSessionID || inflight.has(child)) return null
+  const baseline = dispatchBaselines.get(key)
+  dispatchBaselines.delete(key)
+  if (baseline) dispatchBaselines.set(child, baseline)
+  inflight.delete(key)
+  record.childSessionID = child
+  record.pending = false
+  inflight.set(child, record)
+  return record
+}
+
+function completeInflight(event, ctx) {
   const parentSessionID = String(event?.sessionID ?? "")
   const identity = dispatchIdentity(event)
   const resumeSessionID = String(event?.args?.sessionID ?? event?.input?.sessionID ?? "").trim()
   const childSessionID = childSessionIdOf(event) ||
     (resumeSessionID.startsWith("ses") && resumeSessionID !== parentSessionID ? resumeSessionID : "")
-  // 基线跟着 pending 记录一起 re-key：execute.before 时只有 callId，子会话 id 到这时才知道。
-  try {
-    const callKey = baselineDispatchKey(event)
-    if (callKey && childSessionID && dispatchBaselines.has(callKey)) {
-      dispatchBaselines.set(String(childSessionID), dispatchBaselines.get(callKey))
-      dispatchBaselines.delete(callKey)
-    }
-  } catch {
-    /* 迁移失败不影响主流程 */
+  if (!parentSessionID || (childSessionID && inflight.has(childSessionID))) return null
+  const scoped = [...inflight.entries()].filter(([, row]) => row.owner === ctx && row.parentSessionID === parentSessionID)
+  const exact = scoped.filter(([, row]) => row.callId === identity)
+  let match
+  if (exact.length === 1) match = exact[0]
+  else if (exact.length === 0) {
+    const pending = scoped.filter(([, row]) => row.pending)
+    // An after-only ID can match a unique fingerprint-only before, not a conflicting ID.
+    const agent = event?.input?.agent ?? event?.args?.agent
+    if (pending.length === 1 && (!agent || agent === pending[0][1].agent) &&
+      !(identity.startsWith("id:") && pending[0][1].callId.startsWith("id:"))) match = pending[0]
   }
-  // 先按调用标识找占位；找不到就找该父会话下唯一那条 pending（宿主换了标识也不至于漏账）。
-  let matchedKey = ""
-  for (const [key, record] of inflight) {
-    if (record?.pending !== true) continue
-    if (parentSessionID && String(record.parentSessionID ?? "") !== parentSessionID) continue
-    if (identity && record.callId !== identity) continue
-    matchedKey = key
-    break
-  }
-  if (!matchedKey && childSessionID && inflight.has(childSessionID)) return inflight.get(childSessionID)
-  if (!matchedKey) {
-    const pendings = [...inflight.entries()].filter(
-      ([, record]) =>
-        record?.pending === true &&
-        (!parentSessionID || String(record.parentSessionID ?? "") === parentSessionID),
-    )
-    if (pendings.length === 1) matchedKey = pendings[0][0]
-  }
-  if (!matchedKey) return null
-  const record = inflight.get(matchedKey)
+  if (!match) return null
+  const [matchedKey, record] = match
+  if (!record.pending || record.superseded || record.unknown) return null
   if (!childSessionID) {
     // 宿主没在 after 里给子会话 ID：按 agent + 时间窗去 session.list 找唯一的新子会话补上。
     // 异步做（after 是同步返回点），找不到就保留 pending，判死兜底；绝不并发放宽 MAX_PARALLEL。
@@ -7192,31 +7200,10 @@ function completeInflight(event) {
       .catch((error) => log(`inflight recover: ${message(error)} -- placeholder stays pending`))
     return null
   }
-  inflight.delete(matchedKey)
-  record.childSessionID = childSessionID
-  record.pending = false
-  const existing = inflight.get(childSessionID)
-  if (existing?.released === true) {
-    inflight.set(childSessionID, record)
-    return record
-  }
-  if (existing) {
-    // 保留实名记录，重置通知标记；重复占位已删除。
-    existing.notifiedIdle = false
-    existing.notifiedComplete = false
-    if (completeNoticeEnabled()) existing.notifiedStale = false
-    existing.completeState = null
-    existing.finalOutcome = null
-    existing.pending = false
-    log(`inflight complete: child=${childSessionID} already tracked -- keeping the existing record`)
-    return existing
-  }
-  inflight.set(childSessionID, record)
-  return record
+  return bindInflightChild(matchedKey, record, childSessionID)
 }
 
-/** 时间窗宽度：after 与子会话创建之间的容差；往前多留 2 分钟，往后 1 分钟。 */
-const SESSION_MATCH_SLACK_MS = 2 * 60 * 1000
+/** 下界为派发时刻（不容许提前）；上界保留宿主墙钟最多 1 分钟的前跳容差。 */
 const SESSION_MATCH_FUTURE_MS = 60 * 1000
 /** session.list 的翻页上限：返回条数达到它就是"可能被截断"（零候选不能据此计时回收）。 */
 const RECOVER_LIST_LIMIT = 100
@@ -7239,8 +7226,10 @@ function sessionCreatedAt(session) {
  */
 async function recoverInflightChild(key, record) {
   const parentID = String(record?.parentSessionID ?? "")
-  const list = sessionCtx?.session?.list
-  if (!parentID) return ""
+  const session = record.owner?.session
+  const list = session?.list
+  const current = () => inflight.get(key) === record && record.pending && !record.superseded && !record.unknown
+  if (!parentID || !current()) return ""
   if (typeof list !== "function") {
     warnOnce(
       `inflight-recover:${parentID}:no-list`,
@@ -7250,7 +7239,7 @@ async function recoverInflightChild(key, record) {
   }
   let response
   try {
-    response = await list({ parentID, limit: RECOVER_LIST_LIMIT })
+    response = await list.call(session, { parentID, limit: RECOVER_LIST_LIMIT })
   } catch (error) {
     warnOnce(
       `inflight-recover:${parentID}:list-error`,
@@ -7258,6 +7247,7 @@ async function recoverInflightChild(key, record) {
     )
     return ""
   }
+  if (!current()) return ""
   const rows = sessionPageRows(response)
   if (!rows) {
     warnOnce(
@@ -7267,11 +7257,11 @@ async function recoverInflightChild(key, record) {
     return ""
   }
   const agent = String(record?.agent ?? "")
-  const since = Number(record?.at ?? 0) - SESSION_MATCH_SLACK_MS
+  const since = Number(record.at)
   const until = Date.now() + SESSION_MATCH_FUTURE_MS
   const candidates = rows.filter((session) => {
     const id = typeof session?.id === "string" ? session.id : ""
-    if (!id || inflight.has(id)) return false
+    if (!id || id === parentID || inflight.has(id)) return false
     if (String(session?.parentID ?? "") !== parentID) return false
     if (agent && String(session?.agent ?? "") !== agent) return false
     const created = sessionCreatedAt(session)
@@ -7302,25 +7292,11 @@ async function recoverInflightChild(key, record) {
     )
     return ""
   }
-  if (inflight.get(key) !== record) return "" // 期间已被别的路径补全或释放
-  inflight.delete(key)
-  record.childSessionID = String(candidates[0].id)
-  record.pending = false
-  const existing = inflight.get(record.childSessionID)
-  if (existing) {
-    // 竞态兜底：这条子会话已被别的记录占住（候选筛过 inflight.has，正常走不到）。
-    // 留旧记录，别把它的 startedAt / 预算冲掉；本条退回 pending 让判死兜底，不静默丢账。
-    record.childSessionID = ""
-    record.pending = true
-    inflight.set(key, record)
-    warnOnce(
-      `inflight-recover:${parentID}:already-tracked:${existing.childSessionID || key}`,
-      `inflight recover: parent=${parentID} child=${existing.childSessionID || "?"} already tracked ` +
-        `-- keeping the existing record, placeholder stays pending`,
-    )
-    return ""
-  }
-  inflight.set(record.childSessionID, record)
+  const created = sessionCreatedAt(candidates[0])
+  if (rows.length >= RECOVER_LIST_LIMIT || created === null || [...inflight.values()].some((other) =>
+    other !== record && other.pending && other.owner === record.owner && other.parentSessionID === parentID &&
+    (!other.agent || other.agent === candidates[0].agent) && created >= other.at)) return ""
+  if (!bindInflightChild(key, record, String(candidates[0].id))) return ""
   log(`inflight recover: parent=${parentID} child=${record.childSessionID} agent=${agent || "(空)"} matched by agent+time window`)
   return record.childSessionID
 }
@@ -7352,20 +7328,12 @@ function releaseInflightByChild(sessionID, background) {
   const childSessionID = String(sessionID ?? "").trim()
   if (!childSessionID) return null
   const record = inflight.get(childSessionID)
-  if (!record || record.pending === true || record.released === true) return null
+  if (!record || record.pending || record.released || record.unknown) return null
   if (backgroundMentions(background, childSessionID)) return null
   // 子会话这一轮结束：这次派活的基线也一起丢（它不会再改那些文件）。
   dispatchBaselines.delete(childSessionID)
-  // unknown（过判死线未确认停止）的记录：迟到 idle 不当作停止证明，记录留着继续占冲突，
-  // 直到 unknown 窗口到期由巡检回收。
-  if (record.unknown === true) {
-    record.lateIdleAt = Date.now()
-    return null
-  }
-  // 空回执与失败回执都要留下证据：released 只归还并发名额与文件冲突（两者都跳过 released），
-  // 记录本身留到 released 窗口到期，Task 才能继续显示 failed / 空回执，不被下一次读取当成 pending。
-  const failedReceipt = record.completeState === "failed" || record.completeState === "failed(invalid-receipt)"
-  if (record.lastReport === "empty-reply" || failedReceipt) {
+  // Keep receipt evidence in the existing released window; a bare idle has none.
+  if (record.superseded || record.completeState !== "unknown" || record.receipt) {
     record.released = true
     record.releasedMono = monoNow()
   } else {
@@ -7427,40 +7395,25 @@ function completeNoticeText(record, state, outcome, mono = monoNow()) {
     "请核对产出后决定下一步；本片已结束，勿重复派发。"
 }
 
-function notifyCompleteToParent(sessionID, payload, mono = monoNow()) {
-  if (!completeNoticeEnabled()) return null
-  const child = String(sessionID ?? "").trim()
-  const record = inflight.get(child)
-  if (!record || record.pending === true || record.released === true || record.notifiedComplete === true || backgroundMentions(payload?.background, child)) return null
-  // 迟到 / 重复回执：被新尝试取代的旧代次不再接受任何回执（不写状态、不通知）。
-  if (record.superseded === true || record.unknown === true) return null
+function canDeliverIdle(record) {
+  const live = inflight.get(record.childSessionID)
+  // 已提交的通知不会因同一尝试续派而从待发送批次里消失。
+  const sameAttempt = !live || live === record || (record.noticeLineage && live.noticeLineage === record.noticeLineage)
+  return sameAttempt && !record.superseded && !record.unknown && ![...inflight.values()].some((other) =>
+    record.taskKey && other.owner === record.owner && other.parentSessionID === record.parentSessionID &&
+    other.taskKey === record.taskKey && other.attempt > record.attempt)
+}
+
+function notifyCompleteToParent(record, outcome, mono = monoNow()) {
+  if (!completeNoticeEnabled() || record.notifiedComplete) return null
+  const child = record.childSessionID
   record.notifiedComplete = true
-  record.finalOutcome = idleAssistantShape(payload)
-  record.completeState = classifyReceipt(payload, record.finalOutcome, record.lastReport === "empty-reply")
   const parent = String(record.parentSessionID ?? "").trim()
   if (!parent) return null
   try {
     log(`inflight complete notify: child=${child} parent=${parent} slice=${record.slice} state=${record.completeState}`)
-    const pending = Promise.resolve().then(async () => {
-      let outcome = record.finalOutcome
-      // The actual 2.x idle event carries no messages. Read the documented session
-      // context for a summary, but never delay notification indefinitely.
-      if (!outcome && !payload?.contextAttempted && typeof record.owner?.session?.context === "function") {
-        try {
-          const result = await settleWithin(record.owner.session.context({ sessionID: child }), 1000)
-          const messages = Array.isArray(result) ? result : result?.data
-          const assistant = Array.isArray(messages) ? [...messages].reverse().find((item) => item?.type === "assistant") : null
-          if (assistant && Array.isArray(assistant.content)) {
-            outcome = { content: assistant.content.filter((part) => part?.type === "text").map((part) => part.text ?? "").join("") }
-          }
-        } catch (error) { log(`inflight complete context failed (${message(error)}) -- summary unavailable`) }
-      }
-      const text = completeNoticeText(record, record.completeState, outcome, mono)
-      await sendStaleNotice(parent, text, record.owner, { resume: true })
-    })
-      .catch((error) => log(`inflight complete notify failed (${message(error)}) -- dropped`))
-      .finally(() => idleNotifyPending.delete(pending))
-    idleNotifyPending.add(pending)
+    const text = completeNoticeText(record, record.completeState, outcome, mono)
+    queueParentNotice(record, text, "complete", true)
   } catch (error) { log(`inflight complete notify: ${message(error)} -- skipped`) }
   return record
 }
@@ -7479,6 +7432,52 @@ function idleNotifyText(record, mono = monoNow()) {
 
 /** 在飞的 idle 通知（测试要能等它们落地，不靠计时器）。 */
 const idleNotifyPending = new Set()
+let parentNotices = new WeakMap()
+
+// 一轮状态已提交后才入队。去重键只含身份与语义，不含用时或进度。
+function queueParentNotice(record, text, kind, resume = false) {
+  const owner = record.owner ?? sessionCtx
+  if (!owner) return
+  let parents = parentNotices.get(owner)
+  if (!parents) parentNotices.set(owner, parents = new Map())
+  const parent = String(record.parentSessionID ?? "")
+  let batch = parents.get(parent)
+  if (!batch) parents.set(parent, batch = { seen: new WeakMap(), rows: [], pending: null })
+  let seen = batch.seen.get(record)
+  if (!seen) batch.seen.set(record, seen = new Set())
+  const key = `${kind}:${record.completeState ?? dispatchState(record)}`
+  if (seen.has(key)) return
+  seen.add(key)
+  batch.rows.push({ record, text, kind, resume })
+  if (batch.pending) return
+  const pending = new Promise(resolve => setImmediate(resolve)).then(async () => {
+    const rows = batch.rows.splice(0).filter(row => canDeliverIdle(row.record))
+    batch.pending = null
+    // 单条保留旧文案；合并时给同文的空跑告警补子会话，否则父会话分不清是哪几片。
+    const notices = rows.map(row => row.kind === "empty-reply" && rows.length > 1
+      ? `${row.text}；子会话：${row.record.childSessionID}` : row.text)
+    if (rows.length) await sendStaleNotice(parent, notices.join("\n\n"), owner, {
+      resume: rows.some(row => row.resume),
+      notices,
+    })
+  }).catch(error => log(`inflight notify failed (${message(error)}) -- dropped`))
+    .finally(() => idleNotifyPending.delete(pending))
+  batch.pending = pending
+  idleNotifyPending.add(pending)
+}
+
+function coalescedSessionEmitter(emit) {
+  const queued = new Map()
+  return data => {
+    if (queued.has(data.sessionID)) return
+    const pending = new Promise(resolve => setImmediate(resolve)).then(() => {
+      queued.delete(data.sessionID)
+      return emit(data)
+    }).catch(() => {}).finally(() => idleNotifyPending.delete(pending))
+    queued.set(data.sessionID, pending)
+    idleNotifyPending.add(pending)
+  }
+}
 
 /**
  * Tell the **parent** that one child slice ended. This is the fallback for the host's
@@ -7508,11 +7507,7 @@ function notifyIdleToParent(sessionID, background, mono = monoNow()) {
   try {
     const text = idleNotifyText(record, mono)
     log(`inflight idle notify: child=${childSessionID} parent=${parentSessionID} agent=${record.agent}`)
-    const pending = Promise.resolve()
-      .then(() => sendStaleNotice(parentSessionID, text, record.owner))
-      .catch((error) => log(`inflight idle notify failed (${message(error)}) -- dropped`))
-      .finally(() => idleNotifyPending.delete(pending))
-    idleNotifyPending.add(pending)
+    queueParentNotice(record, text, "idle")
   } catch (error) {
     log(`inflight idle notify: ${message(error)} -- skipped`)
   }
@@ -7543,14 +7538,31 @@ function idleAssistantShape(payload) {
     const type = String(part?.type ?? "").toLowerCase()
     return type === "tool" || type === "tool-call" || type === "tool_call" || type === "toolcall"
   }))
-  return { tokensOut, content, hasToolCall }
+  return { tokensOut, content, hasToolCall, messageID: info.id ?? assistant.id, createdAt: sessionCreatedAt(info) }
 }
 
-function classifyReceipt(payload, shape = idleAssistantShape(payload), empty = false) {
+function idleAssistantEvidence(shape) {
+  if (!shape) return null
+  return { messageID: String(shape.messageID ?? ""), contentKey: createHash("sha256").update(shape.content.trim()).digest("hex") }
+}
+
+function resumedIdleIsCurrent(record, payload, shape, evidence, roundCandidates) {
+  // 旧宿主只有 bare idle 时保留原来的释放兜底；它不能凭空生成回执或勾账。
+  if (!shape && !payload?.messages?.length && !payload?.status && !payload?.result && !payload?.error && payload?.success == null) return true
+  if (evidence?.messageID && record.idleMessageIDs?.has(evidence.messageID)) return false
+  // 属于新轮的宿主时间必须严格晚于续派时刻：同毫秒 T 的旧消息不算本轮。
+  if (shape?.createdAt != null) return shape.createdAt > record.at
+  // 没有宿主时间戳时，只凭「新 messageID」或「内容与上一轮不同」不能证明属于本轮；
+  // 仅放行本轮已用时间戳证据观察过的消息 ID（已落账的 roundMessageIDs 或本 payload 中
+  // 带严格更晚时间戳的候选），其余保守拒绝提交（交给判死/人工）。
+  const id = evidence?.messageID
+  return Boolean(id && (record.roundMessageIDs?.has(id) || roundCandidates?.has(id)))
+}
+
+function classifyReceipt(payload, shape) {
   const hostState = String(payload?.status ?? payload?.result?.status ?? "").trim().toLowerCase()
   if (["cancelled", "canceled", "interrupted", "aborted"].includes(hostState)) return "cancelled"
   if (payload?.error || payload?.result?.error || ["failed", "error"].includes(hostState)) return "failed"
-  if (empty) return "empty-reply"
   const text = shape?.content
   if (typeof text !== "string" || !text.trim()) return "unknown"
   const match = /^STATUS:[ \t]*(progress|waiting|ready|blocked|failed|dropped)[ \t]*\r?$/i.exec(text.split("\n", 1)[0])
@@ -7559,24 +7571,36 @@ function classifyReceipt(payload, shape = idleAssistantShape(payload), empty = f
 
 const EMPTY_REPLY_WARNING = "该片空回复（empty-reply）：无 assistant 输出也无工具调用，疑似模型或宿主不可用，请检查该 worker 的模型链"
 
-function warnEmptyChildRun(ctx, sessionID, payload) {
+function receiptFields(content) {
+  const fields = { files: "unknown", evidence: "unknown", blockers: "unknown", remaining: "unknown" }
+  const sections = new Map()
+  let section = ""
+  for (const line of String(content ?? "").split(/\r?\n/).slice(1)) {
+    const heading = /^([A-Z][A-Z _-]*):[ \t]*(.*)$/.exec(line)
+    if (heading) {
+      const name = heading[1].trim().toLowerCase().replace(/[ _-]+/g, "-")
+      section = ["unfinished", "unfinished-items", "remaining"].includes(name) ? "remaining" : name
+      if (Object.hasOwn(fields, section)) sections.set(section, [...(sections.get(section) ?? []), heading[2]])
+    } else if (Object.hasOwn(fields, section)) sections.get(section).push(line)
+  }
+  for (const [key, lines] of sections) fields[key] = lines.join("\n").trim() || "unknown"
+  return fields
+}
+
+function warnEmptyChildRun(ctx, sessionID, payload, shape, record) {
   const threshold = emptyRunThreshold()
   if (threshold === 0) return false
-  const shape = idleAssistantShape(payload)
   if (!shape) {
     log(`empty-run check: idle payload for child=${sessionID} lacks assistant tokens/content -- skipped`)
     return false
   }
-  const record = inflight.get(sessionID)
-  if (shape.tokensOut !== 0 || shape.content.trim() !== "" || shape.hasToolCall) {
-    if (record?.released !== true && record?.lastReport === "empty-reply") record.lastReport = null
-    return false
-  }
-  const alreadyReported = record?.lastReport === "empty-reply"
+  if (shape.tokensOut !== 0 || shape.content.trim() !== "" || shape.hasToolCall) return false
   if (record) record.lastReport = "empty-reply"
   const parentID = String(record?.parentSessionID ?? payload?.parentID ?? payload?.parentSessionID ?? sessionParentCache.get(sessionID) ?? "").trim()
+  const firstWarning = warnOnce(`empty-run:${sessionID}:${record?.id ?? ""}`, EMPTY_REPLY_WARNING)
+  if (!record && !firstWarning) return true
   markEmptyReply(parentID, record?.sliceId, record?.agent)
-  if (!alreadyReported) {
+  {
     const sliceID = String(record?.sliceId || payload?.sliceId || payload?.sliceID || sessionID).replace(/[^A-Za-z0-9._-]/g, "_")
     const safeParentID = parentID.replace(/[^A-Za-z0-9._-]/g, "_")
     const base = gateBase(ctx, { sessionID: parentID }) || dirField(sessionDirCache.get(sessionID))
@@ -7599,10 +7623,9 @@ function warnEmptyChildRun(ctx, sessionID, payload) {
     log(`empty-run check: child=${sessionID} has no parent session -- skipped`)
     return true
   }
-  const warning = EMPTY_REPLY_WARNING
-  if (completeNoticeEnabled() && record && (record.released === true || record.notifiedComplete === true || alreadyReported || (record.pending !== true && !backgroundMentions(payload?.background, sessionID)))) return true
-  if (warnOnce(`empty-run:${sessionID}:${record?.id ?? ""}`, warning)) {
-    void sendStaleNotice(parentID, warning, ctx).catch((error) => log(`empty-run warning delivery failed (${message(error)})`))
+  if (firstWarning && idleNotifyEnabled() && (!record || !completeNoticeEnabled())) {
+    const noticeRecord = record ?? { owner: ctx, parentSessionID: parentID, childSessionID: sessionID }
+    queueParentNotice(noticeRecord, EMPTY_REPLY_WARNING, "empty-reply")
   }
   return true
 }
@@ -7949,7 +7972,7 @@ function routerInflightListing(context, ctx) {
   // 只读投影：数据一律来自 `orchestrationView`（账本行 + inflight 记录），不另存一份状态。
   let view = null
   try {
-    view = buildOrchestrationView(gateBase(ctx, { sessionID: parentID }), parentID)
+    view = buildOrchestrationView(gateBase(ctx, { sessionID: parentID }), parentID, ctx)
   } catch (error) {
     log(`router_inflight: view failed (${message(error)}) -- falling back to raw records`)
   }
@@ -9003,6 +9026,7 @@ export function __resetForTest() {
   runtimeConfig = null
   runtimeRoleMap = null
   idleNotifyPending.clear()
+  parentNotices = new WeakMap()
   staleNotifier = null
   sessionCtx = null
   sessionDirCache.clear()
@@ -9856,7 +9880,7 @@ async function registerInflightCompletion(ctx) {
         }
         try {
           if (String(event?.tool ?? "") !== "subagent") return
-          const record = completeInflight(event)
+          const record = completeInflight(event, ctx)
           if (!record) return
           log(
             `inflight complete: parent=${record.parentSessionID} child=${record.childSessionID} agent=${record.agent}`,
@@ -9882,8 +9906,8 @@ async function registerIdleRelease(ctx) {
     return
   }
   try {
-    const contextPending = new Set()
-    const handleIdle = (payload) => {
+    const contextPending = new WeakSet()
+    const handleIdle = (payload, expected = null) => {
       try {
         const sessionID = String(payload?.sessionID ?? payload?.sessionId ?? "").trim()
         if (!sessionID) {
@@ -9891,33 +9915,65 @@ async function registerIdleRelease(ctx) {
           return
         }
         const current = inflight.get(sessionID)
-        if (completeNoticeEnabled() && !payload?.contextAttempted && !Array.isArray(payload?.messages) && current && current.pending !== true && current.released !== true && current.notifiedComplete !== true && typeof current.owner?.session?.context === "function") {
-          if (contextPending.has(sessionID)) return
-          contextPending.add(sessionID)
+        if ((expected && expected !== current) || backgroundMentions(payload?.background, sessionID)) return
+        if (current && (current.owner !== ctx || current.pending || current.released || current.completeState || current.unknown)) return
+        if (current?.superseded) {
+          // A bare host idle may return the old slot, but must not accept a receipt or touch its Task.
+          if (!expected && !Array.isArray(payload?.messages) && !payload?.status && !payload?.result && !payload?.error && payload?.success == null && idleReleaseEnabled()) {
+            releaseInflightByChild(sessionID, payload?.background)
+          }
+          return
+        }
+        if (!expected && !payload?.contextAttempted && !Array.isArray(payload?.messages) && typeof current?.owner?.session?.context === "function") {
+          if (contextPending.has(current)) return
+          contextPending.add(current)
           const pending = Promise.resolve().then(async () => {
             const result = await settleWithin(current.owner.session.context({ sessionID }), 1000)
             const messages = Array.isArray(result) ? result : result?.data
-            handleIdle({ ...payload, ...(Array.isArray(messages) ? { messages, contextMessages: true } : {}), contextAttempted: true })
+            handleIdle({ ...payload, ...(Array.isArray(messages) ? { messages, contextMessages: true } : {}), contextAttempted: true }, current)
           }).catch((error) => {
             log(`inflight complete context failed (${message(error)}) -- summary unavailable`)
-            handleIdle({ ...payload, contextAttempted: true })
-          }).finally(() => { contextPending.delete(sessionID); idleNotifyPending.delete(pending) })
+            handleIdle({ ...payload, contextAttempted: true }, current)
+          }).finally(() => { contextPending.delete(current); idleNotifyPending.delete(pending) })
           idleNotifyPending.add(pending)
           return
         }
-        const initialState = classifyReceipt(payload)
-        const ended = !backgroundMentions(payload?.background, sessionID)
-        const emptyReply = ended && !["cancelled", "failed"].includes(initialState) && warnEmptyChildRun(ctx, sessionID, payload)
-        const receiptState = classifyReceipt(payload, undefined, emptyReply)
-        // 先通知再释放：释放会把记录删掉，之后就没法知道该给哪个父会话发什么了。
-        // 通知自带 try/catch，它的任何问题都不许影响下面的释放。
-        if (ended && receiptState === "ready") markTodoDoneForIdle(ctx, sessionID, payload)
-        if (completeNoticeEnabled()) notifyCompleteToParent(sessionID, payload)
+        const shape = idleAssistantShape(payload)
+        const evidence = current ? idleAssistantEvidence(shape) : null
+        // 本轮候选 ID：只认严格晚于续派时刻的宿主时间戳；先收集用于校验，载荷通过校验后才写入
+        // roundMessageIDs，被拒 payload 不得灌注该集合。
+        const roundCandidates = new Set()
+        if (current?.resumed && Array.isArray(payload?.messages)) {
+          for (const item of payload.messages) {
+            const info = item?.info && typeof item.info === "object" ? item.info : item
+            const id = String(item?.info?.id ?? item?.id ?? "")
+            const created = sessionCreatedAt(info)
+            if (id && created != null && created > current.at) roundCandidates.add(id)
+          }
+        }
+        if (current?.resumed && !resumedIdleIsCurrent(current, payload, shape, evidence, roundCandidates)) return
+        if (current?.resumed) for (const id of roundCandidates) (current.roundMessageIDs ??= new Set()).add(id)
+        let state = classifyReceipt(payload, shape)
+        if (current) {
+          // idle/context 可能包含不止最后一条助手消息。保留已观察的 ID，续派时不把旧消息当新回执。
+          if (Array.isArray(payload?.messages)) for (const item of payload.messages) {
+            const id = String(item?.info?.id ?? item?.id ?? "")
+            if (id) (current.idleMessageIDs ??= new Set()).add(id)
+          }
+          current.idleAssistant = evidence
+          current.completeState = state
+          current.receipt = shape ? receiptFields(shape.content) : null
+        }
+        if (state === "unknown" && warnEmptyChildRun(ctx, sessionID, payload, shape, current)) state = "empty-reply"
+        if (!current) return
+        current.completeState = state
+        if (state === "ready") markTodoDoneForIdle(ctx, sessionID, payload)
+        if (completeNoticeEnabled()) notifyCompleteToParent(current, shape)
         else notifyIdleToParent(sessionID, payload?.background)
+        statusByContext.get(ctx)?.changed(current.parentSessionID)
         if (!idleReleaseEnabled()) return
         const record = releaseInflightByChild(sessionID, payload?.background)
         if (!record) return
-        statusByContext.get(ctx)?.changed(record.parentSessionID)
         log(`inflight release: idle child=${sessionID} parent=${record.parentSessionID} agent=${record.agent}`)
       } catch (error) {
         log(`inflight release failed (${message(error)}) -- the 60 s sweep still covers it`)
@@ -10727,29 +10783,38 @@ function sessionSnapshot(ctx, sessionID) {
   if (!/^[\w-]+$/.test(sessionID)) throw Error('无效会话')
   const state = statusByContext.get(ctx).snapshot(sessionID)
   const base = gateBase(ctx,{sessionID})
-  const plan = readTodoPlan(base,sessionID)
+  const view = buildOrchestrationView(base, sessionID, ctx)
   const tasks = []
-  const activeIds = new Set()
-  for (const record of inflight.values()) {
-    if (record.parentSessionID !== sessionID || record.owner && record.owner !== ctx) continue
-    if (record.sliceId) activeIds.add(String(record.sliceId))
-    const ageMs = inflightBudgetAgeMs(record)
-    const over = record.budgetMin > 0 && ageMs > record.budgetMin * 60000
-    const progress = record.lastActivity ? `最近：${record.lastTool} · ${new Date(record.lastActivity).toLocaleTimeString()}${Date.now()-record.lastActivity>staleMs()?' · 暂无新工具活动':''}` : ''
-    tasks.push({label:String(record.slice || record.agent),agent:String(record.agent),childID:record.childSessionID || '', ageMs,progress,
-      state:record.lastReport === 'empty-reply' ? '空回复' : record.released ? '已释放，待核对' : record.pending ? '派发中' : over ? '超预算，未确认停止' : '执行中'})
+  const used = new Set()
+  const append = (item, task) => {
+    const over = item.budgetMin > 0 && item.ageMs > item.budgetMin * 60000
+    const progress = item.lastActivity ? `最近：${item.lastTool || ''} · ${new Date(item.lastActivity).toLocaleTimeString()}${Date.now()-item.lastActivity>staleMs()?' · 暂无新工具活动':''}` : ''
+    tasks.push({ label: item.slice || item.agent, agent: item.agent, childID: item.childSessionID,
+      ageMs: item.ageMs, progress,
+      state: item.lastReport === 'empty-reply' || item.completeState === 'empty-reply' ? '空回复' :
+        item.released ? '已释放，待核对' : item.pending ? '派发中' : over || item.state === 'unknown' ? '超预算，未确认停止' : '执行中',
+      ...(item.taskKey ? { taskKey: item.taskKey } : {}),
+      ...(item.attempt === undefined ? {} : { attempt: item.attempt }),
+      ...(task ? { taskState: task.state } : {}),
+      dispatchState: item.state,
+      ...(item.completeState == null ? {} : { completeState: item.completeState }),
+      canStop: item.canStop,
+    })
+    used.add(item.key)
   }
-  if (plan.ok) {
-    const done = new Set(plan.rows.filter(row=>todoRowDone(row,plan.header)).map(todoRowId))
-    for (const row of plan.rows) {
-      const id = todoRowId(row)
-      if (activeIds.has(id)) continue
-      const waiting = parseDeps(row['依赖'])?.filter(id=>!done.has(id))
-      const state = done.has(id) ? '账本已完成' : /blocked|受阻/.test(row['状态']) ? '受阻' : /failed|失败/.test(row['状态']) ? '失败' : waiting?.length ? `等待 #${waiting.join('、#')}` : '待确认'
-      tasks.push({label:sliceLabel(row),agent:String(row.worker ?? ''),childID:'',state,ageMs:0,progress:String(row['可改文件'] ?? '')})
-    }
+  for (const task of view.tasks) {
+    const own = view.dispatches.filter(item => task.dispatches.includes(item.key))
+    const item = own.at(-1)
+    if (item) append(item, task)
+    else tasks.push({ label: task.name || task.sliceId, agent: task.worker, childID: '', ageMs: 0, progress: '',
+      taskKey: task.taskKey, taskState: task.state, canStop: false,
+      state: task.state === 'succeeded' ? '账本已完成' : task.state === 'failed' ? '失败' : task.blockedBy.length ? `等待 #${task.blockedBy.join('、#')}` : task.state === 'blocked' ? '受阻' : '待确认' })
   }
-  return {...state,tasks,ledger:plan.ok ? plan.path : ''}
+  for (const item of view.dispatches) {
+    if (used.has(item.key) || item.superseded || view.tasks.some(task => task.taskKey === item.taskKey)) continue
+    append(item)
+  }
+  return {...state,tasks,ledger:view.run.planOk ? view.run.planPath : ''}
 }
 
 const __pluginDefinition = {
@@ -10814,7 +10879,7 @@ const __pluginDefinition = {
       // 同一 location 的旧注册清理失败不影响新注册
     }
     let latestDecision
-    const status = createSessionStatus(data => __rpcReg.events.emit('sessionChanged',data))
+    const status = createSessionStatus(coalescedSessionEmitter(data => __rpcReg.events.emit('sessionChanged',data)))
     statusByContext.set(ctx,status)
     const __rpcReg = await ctx.rpc.register(RouterKitRpc, {
       ping: async () => ({ ok: true }),

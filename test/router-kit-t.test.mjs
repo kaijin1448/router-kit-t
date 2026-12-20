@@ -4684,6 +4684,652 @@ test("inflight③：execute.after 补全子会话 ID（不销账），释放交�
   }
 })
 
+test("P2-view 当前尝试与 RPC、inflight、账本一致并隔离 owner", async () => {
+  const kit = await boot()
+  try {
+    await inFreshCwd("p2-view-current", planned([TODO_HEADER, TODO_SEP, todoRow(1, "甲", "rt-deep", "a.js", "B1")]), async ({ dir }) => {
+      const parent = "p2-view"
+      writeScopedTodo(parent, planned([TODO_HEADER, TODO_SEP, todoRow(1, "甲", "rt-deep", "a.js", "B1")]))
+      for (const id of ["old", "new"]) {
+        const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：a.js"), id }
+        kit.toolBefore(event)
+        kit.toolAfter({ ...event, result: { metadata: { sessionID: `ses-view-${id}` } } })
+      }
+      const { definition, handlers } = rpcOf(kit)
+      kit.toolAfter({ sessionID: "ses-view-new", tool: "read", id: "activity", status: "completed", result: { content: "activity" } })
+      const snapshot = await handlers.getSessionStatus({ sessionID: parent })
+      assertRpcOutput(definition, "getSessionStatus", snapshot)
+      assert.equal(snapshot.tasks.length, 2, "账本两行各一项，旧代次仅留 inflight 诊断")
+      assert.equal(snapshot.tasks.filter(row => row.taskKey === "1:1").length, 1)
+      const task = snapshot.tasks.find(row => row.taskKey === "1:1")
+      assert.equal(task.taskKey, "1:1")
+      assert.equal(task.attempt, 2)
+      assert.equal(task.taskState, "running")
+      assert.equal(task.dispatchState, "running")
+      assert.equal(task.canStop, true)
+      assert.match(task.progress, /最近：read/)
+      assert.equal(Object.hasOwn(task, "completeState"), false)
+      const listing = JSON.parse((await kit.tool("router_inflight").execute({}, { sessionID: parent })).content)
+      assert.equal(listing.inflight.find(row => !row.superseded).state, task.dispatchState)
+      assert.equal(listing.inflight.filter(row => row.superseded).length, 1)
+      assert.equal(snapshot.ledger.replace(/\\/g, "/"), join(dir, ".router", "sessions", parent, "todo.md").replace(/\\/g, "/"))
+      const other = await boot()
+      assert.equal((await rpcOf(other).handlers.getSessionStatus({ sessionID: parent })).tasks.some(row => row.childID), false)
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-view 无关联记录、空回复与失败证据保留且不可停止", async () => {
+  const kit = await boot()
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  try {
+    await inFreshCwd("p2-view-orphan", undefined, async () => {
+      for (const [child, content] of [["ses-view-empty", ""], ["ses-view-failed", "STATUS: failed\nFILES: none"]]) {
+        await dispatchedChild(kit, "p2-orphan", child, child)
+        kit.idle({ sessionID: child, background: [], messages: [{ role: "assistant", tokens_out: 0, content }] })
+      }
+      await __settleIdleNotifyForTest()
+      const { definition, handlers } = rpcOf(kit)
+      const snapshot = await handlers.getSessionStatus({ sessionID: "p2-orphan" })
+      assertRpcOutput(definition, "getSessionStatus", snapshot)
+      assert.equal(snapshot.tasks.length, 2)
+      assert.deepEqual(snapshot.tasks.map(row => row.completeState).sort(), ["empty-reply", "failed"])
+      for (const row of snapshot.tasks) {
+        assert.equal(row.canStop, false)
+        assert.equal(Object.hasOwn(row, "taskKey"), false)
+        assert.equal(Object.hasOwn(row, "taskState"), false)
+      }
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-view 同批通知合并、跨父隔离、重复与轮询静默", async () => {
+  const kit = await boot()
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  try {
+    await inFreshCwd("p2-view-notify", undefined, async () => {
+      for (const [parent, child] of [["p2-batch", "ses-batch-a"], ["p2-batch", "ses-batch-b"], ["p2-isolated", "ses-isolated"]]) await dispatchedChild(kit, parent, child, child)
+      await __settleIdleNotifyForTest()
+      const emitted = kit.ctx.rpc.registrations.at(-1).events
+      const before = emitted.length
+      for (const child of ["ses-batch-a", "ses-batch-b", "ses-isolated"]) {
+        const payload = { sessionID: child, background: [], messages: [{ role: "assistant", content: "STATUS: failed\nFILES: none\nBLOCKERS: specific failure" }] }
+        kit.idle(payload)
+        kit.idle(payload)
+      }
+      await __settleIdleNotifyForTest()
+      assert.equal(kit.syntheticCalls.length, 2)
+      const combined = kit.syntheticCalls.find(row => row.sessionID === "p2-batch")
+      assert.match(combined.text, /ses-batch-a/)
+      assert.match(combined.text, /ses-batch-b/)
+      assert.match(combined.text, /specific failure/)
+      assert.equal(emitted.slice(before).filter(row => row.name === "sessionChanged").length, 2)
+      const count = kit.syntheticCalls.length
+      const snapshot = await rpcOf(kit).handlers.getSessionStatus({ sessionID: "p2-batch" })
+      assert.equal(snapshot.notices.length, 2, "合并父消息仍分别保留每片通知摘要")
+      await kit.tool("router_inflight").execute({}, { sessionID: "p2-batch" })
+      __sweepInflightForTest()
+      await __settleIdleNotifyForTest()
+      assert.equal(kit.syntheticCalls.length, count)
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-view 通知开关保持语义，关闭完成通知沿用 idle 后备", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const names = ["ROUTER_KIT_T_IDLE_NOTIFY", "ROUTER_KIT_T_COMPLETE_NOTICE"]
+  const old = names.map(name => process.env[name])
+  try {
+    for (const [idle, complete, expected] of [["0", "1", 0], ["1", "0", 1]]) {
+      __resetForTest()
+      const kit = await boot()
+      process.env[names[0]] = idle
+      process.env[names[1]] = complete
+      await inFreshCwd(`p2-view-switch-${idle}`, undefined, async () => {
+        await dispatchedChild(kit, "p2-switch", "switch", "ses-switch")
+        const payload = { sessionID: "ses-switch", background: [], messages: [{ role: "assistant", content: "STATUS: failed\nFILES: none" }] }
+        kit.idle(payload)
+        kit.idle(payload)
+        await __settleIdleNotifyForTest()
+        assert.equal(kit.syntheticCalls.length, expected)
+        const { definition, handlers } = rpcOf(kit)
+        const snapshot = await handlers.getSessionStatus({ sessionID: "p2-switch" })
+        assertRpcOutput(definition, "getSessionStatus", snapshot)
+        assert.equal(snapshot.tasks[0].completeState, "failed")
+      })
+    }
+  } finally {
+    names.forEach((name, index) => old[index] === undefined ? delete process.env[name] : process.env[name] = old[index])
+    __resetForTest()
+  }
+})
+
+test("P2-bind 显式冲突不借唯一 pending 串绑", async () => {
+  const kit = await boot()
+  try {
+    await inFreshCwd("p2-bind-conflict", undefined, async () => {
+      const event = dispatchOf("p2-parent", "rt-deep", "工作\n可改文件：test/router-kit-t.test.mjs")
+      kit.toolBefore({ ...event, id: "before-A" })
+      kit.toolAfter({ ...event, id: "after-B", result: { metadata: { sessionID: "ses-wrong" } } })
+      assert.deepEqual(__inflightSnapshotForTest("p2-parent").map((row) => [row.childSessionID, row.pending]), [["", true]])
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-receipt 通知关闭时仍保存结构化失败回执", async () => {
+  const kit = await boot()
+  const old = process.env.ROUTER_KIT_T_COMPLETE_NOTICE
+  const idle = process.env.ROUTER_KIT_T_IDLE_NOTIFY
+  process.env.ROUTER_KIT_T_COMPLETE_NOTICE = "0"
+  process.env.ROUTER_KIT_T_IDLE_NOTIFY = "0"
+  try {
+    await inFreshCwd("p2-receipt-muted", undefined, async () => {
+      await dispatchedChild(kit, "p2-muted", "p2-muted-call", "ses-muted")
+      kit.idle({ sessionID: "ses-muted", background: [], messages: [{ role: "assistant", content: "STATUS: failed\nFILES: none\nEVIDENCE: npm test failed\nBLOCKERS: missing fixture" }] })
+      const [row] = __inflightSnapshotForTest("p2-muted")
+      assert.equal(row?.completeState, "failed")
+      assert.deepEqual(row.receipt, { files: "none", evidence: "npm test failed", blockers: "missing fixture", remaining: "unknown" })
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_COMPLETE_NOTICE
+    else process.env.ROUTER_KIT_T_COMPLETE_NOTICE = old
+    if (idle === undefined) delete process.env.ROUTER_KIT_T_IDLE_NOTIFY
+    else process.env.ROUTER_KIT_T_IDLE_NOTIFY = idle
+    __resetForTest()
+  }
+})
+
+test("P2-bind 同角色两片两种 after × 两种 idle 顺序分别绑定 Task", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  for (const reverseAfter of [false, true]) for (const reverseIdle of [false, true]) {
+    const kit = await boot()
+    try {
+      await inFreshCwd(`p2-order-${reverseAfter}-${reverseIdle}`, undefined, async () => {
+        const parent = "p2-order"
+        writeScopedTodo(parent, planned([TODO_HEADER, TODO_SEP, todoRow(1, "甲", "rt-deep", "a.js", "B1"), todoRow(2, "乙", "rt-deep", "b.js", "B1")]))
+        const events = [1, 2].map((n) => ({ ...dispatchOf(parent, "rt-deep", `#${n} 工作\n可改文件：${n === 1 ? "a" : "b"}.js`), fixtureExact: true, callID: `call-${n}` }))
+        events.forEach((event) => kit.toolBefore(event))
+        for (const n of reverseAfter ? [2, 1] : [1, 2]) kit.toolAfter({ ...events[n - 1], result: { metadata: { sessionID: `ses-order-${n}` } } })
+        assert.deepEqual(__inflightSnapshotForTest(parent).map((row) => [row.childSessionID, row.taskKey]).sort(), [["ses-order-1", "1:1"], ["ses-order-2", "1:2"]])
+        for (const n of reverseIdle ? [2, 1] : [1, 2]) kit.idle({ sessionID: `ses-order-${n}`, background: [], messages: [{ role: "assistant", content: "STATUS: ready\nFILES: none" }] })
+        await __settleIdleNotifyForTest()
+        const before = __inflightSnapshotForTest(parent)
+        for (const event of events) kit.toolAfter({ ...event, result: { metadata: { sessionID: `ses-order-${events.indexOf(event) + 1}` } } })
+        assert.deepEqual(__inflightSnapshotForTest(parent), before, "重复 after 不重置回执和代次")
+        const notices = kit.syntheticCalls.filter((row) => row.sessionID === parent)
+        assert.equal(notices.length, 1)
+        for (const n of [1, 2]) assert.match(notices[0].text, new RegExp(`ses-order-${n}`))
+      })
+    } finally { __resetForTest() }
+  }
+})
+
+test("P2-bind 跨父同调用号、共享指纹、缺父标识与已占 child 均不串绑", async () => {
+  const kit = await boot()
+  try {
+    await inFreshCwd("p2-bind-boundaries", undefined, async () => {
+      const make = (parent, id) => ({ ...dispatchOf(parent, "rt-deep", "共同首行\n可改文件：a.js"), ...(id ? { id } : {}) })
+      const a = make("p2-a", "same"), b = make("p2-b", "same")
+      kit.toolBefore(a); kit.toolBefore(b)
+      kit.toolAfter({ ...b, result: { metadata: { sessionID: "ses-b" } } })
+      kit.toolAfter({ ...a, result: { metadata: { sessionID: "ses-b" } } })
+      assert.equal(__inflightSnapshotForTest("p2-a")[0].pending, true)
+      kit.toolAfter({ ...a, sessionID: "", result: { metadata: { sessionID: "ses-a" } } })
+      assert.equal(__inflightSnapshotForTest("p2-a")[0].pending, true)
+      kit.toolAfter({ ...a, result: { metadata: { sessionID: "ses-a" } } })
+      assert.equal(__inflightSnapshotForTest("p2-a")[0].childSessionID, "ses-a")
+      const weak = make("p2-weak")
+      kit.toolBefore(weak); kit.toolBefore(weak)
+      kit.toolAfter({ ...weak, result: { metadata: { sessionID: "ses-ambiguous" } } })
+      assert.equal(__inflightSnapshotForTest("p2-weak").filter((row) => row.pending).length, 2)
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-receipt 旧代次 ready、空回复与 unknown 不写账本进度或通知", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const old = process.env.ROUTER_KIT_T_AUTO_DONE
+  process.env.ROUTER_KIT_T_AUTO_DONE = "0"
+  try {
+    await inFreshCwd("p2-old-receipt", TODO_OK, async ({ dir }) => {
+      const parent = "p2-old"
+      await dispatchedChild(kit, parent, "old", "ses-old")
+      await dispatchedChild(kit, parent, "new", "ses-new")
+      const todo = join(dir, ".router", "sessions", parent, "todo.md")
+      const before = readFileSync(todo, "utf8")
+      for (const content of ["STATUS: ready\nFILES: none", ""]) kit.idle({ sessionID: "ses-old", status: "completed", background: [], messages: [{ role: "assistant", tokens_out: 0, content }] })
+      assert.equal(readFileSync(todo, "utf8"), before)
+      assert.equal(existsSync(join(dir, ".router", "sessions", parent, "progress", "1.prog.jsonl")), false)
+      assert.equal(__inflightSnapshotForTest(parent).find((row) => row.childSessionID === "ses-new").completeState, null)
+      await __settleIdleNotifyForTest()
+      assert.equal(kit.syntheticCalls.length, 0)
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_AUTO_DONE
+    else process.env.ROUTER_KIT_T_AUTO_DONE = old
+    __resetForTest()
+  }
+})
+
+test("P2-receipt 续派不涨 attempt 且异步旧 context 不能提交新轮", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  try {
+    await inFreshCwd("p2-stale-context", undefined, async () => {
+      await dispatchedChild(kit, "p2-context", "round-1", "ses-context")
+      let finish
+      let started
+      const entered = new Promise((resolve) => { started = resolve })
+      kit.ctx.session.context = () => { started(); return new Promise((resolve) => { finish = resolve }) }
+      kit.idle({ sessionID: "ses-context", background: [] })
+      await entered
+      const prior = __inflightSnapshotForTest("p2-context")[0]
+      const event = { ...dispatchOf("p2-context", "rt-deep", "续派\n可改文件：a.js"), id: "round-2" }
+      event.input.sessionID = "ses-context"
+      kit.toolBefore(event)
+      kit.toolAfter(event)
+      finish({ data: [{ type: "assistant", content: [{ type: "text", text: "STATUS: ready\nFILES: none" }] }] })
+      await __settleIdleNotifyForTest()
+      const [current] = __inflightSnapshotForTest("p2-context")
+      assert.equal(current.attempt, prior.attempt)
+      assert.equal(current.completeState, null)
+      assert.equal(current.released, false)
+      assert.equal(kit.syntheticCalls.length, 0)
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-fix 恢复关联拒绝派发前一分钟的旧子会话，仍可绑定唯一新子会话", async () => {
+  const kit = await boot()
+  try {
+    await inFreshCwd("p2-fix-recovery", TODO_OK, async () => {
+      const oldCreated = Date.now() - 60_000
+      kit.ctx.session.list = async ({ parentID }) => ({ data: [
+        { id: "ses-old-untracked", parentID, agent: "rt-deep", time: { created: oldCreated } },
+        ...(parentID === "fix-recovery-new" ? [{ id: "ses-new-unique", parentID, agent: "rt-deep", time: { created: Date.now() } }] : []),
+      ] })
+      for (const [parent, expected] of [["fix-recovery-old", ""], ["fix-recovery-new", "ses-new-unique"]]) {
+        const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：plugin/router-kit-t.js"), id: parent }
+        kit.toolBefore(event)
+        kit.toolAfter({ ...event, output: "started" })
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.deepEqual(__inflightSnapshotForTest(parent).map(({ childSessionID, pending }) => [childSessionID, pending]), [[expected, !expected]])
+      }
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-fix 续派拒绝旧轮 completed + ready 重放，新回执仍释放并勾账", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const previous = process.env.ROUTER_KIT_T_AUTO_DONE
+  process.env.ROUTER_KIT_T_AUTO_DONE = "1"
+  try {
+    await inFreshCwd("p2-fix-idle-replay", TODO_OK, async ({ dir }) => {
+      for (const mode of ["direct", "context", "unseen", "identified"]) {
+        const parent = `fix-idle-${mode}`, child = `ses-fix-idle-${mode}`
+        const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：plugin/router-kit-t.js"), id: `${mode}-old` }
+        kit.toolBefore(event)
+        kit.toolAfter({ ...event, result: { metadata: { sessionID: child } } })
+        const todo = join(dir, ".router", "sessions", parent, "todo.md")
+        const before = readFileSync(todo, "utf8")
+        const messages = [{ role: "assistant", content: "STATUS: ready\nFILES: none\nEVIDENCE: 旧轮", ...(mode === "identified" ? { id: "msg-old" } : {}) }]
+        if (mode !== "unseen") {
+          kit.idle({ sessionID: child, background: [], messages })
+          await __settleIdleNotifyForTest()
+          assert.equal(__inflightSnapshotForTest(parent)[0].completeState, "ready")
+        }
+        const resume = { ...event, id: `${mode}-new`, input: { ...event.input, sessionID: child } }
+        kit.toolBefore(resume)
+        kit.toolAfter(resume)
+        const noticeCount = kit.syntheticCalls.length
+        const replay = { sessionID: child, background: [], status: "completed" }
+        if (mode === "context") kit.ctx.session.context = async () => ({ data: structuredClone(messages) })
+        kit.idle(mode === "context" ? replay : { ...replay, messages: structuredClone(messages) })
+        await __settleIdleNotifyForTest()
+        const [current] = __inflightSnapshotForTest(parent)
+        const autoDoneWrites = Number(readFileSync(todo, "utf8") !== before)
+        assert.deepEqual([current.completeState, current.released, autoDoneWrites], [null, false, 0], mode)
+        assert.equal(kit.syntheticCalls.length, noticeCount)
+
+        // 严格晚于续派时刻 record.at 的宿主时间才算新轮回执（同毫秒不算）。
+        const fresh = [{
+          role: "assistant", content: "STATUS: ready\nFILES: none\nEVIDENCE: 新轮",
+          ...(mode === "identified" ? { id: "msg-new" } : {}),
+          time: { created: __inflightSnapshotForTest(parent)[0].at + 1 },
+        }]
+        if (mode === "context") kit.ctx.session.context = async () => ({ data: fresh })
+        kit.idle(mode === "context" ? replay : { ...replay, messages: fresh })
+        await __settleIdleNotifyForTest()
+        const [finished] = __inflightSnapshotForTest(parent)
+        assert.deepEqual([finished.completeState, finished.released], ["ready", true], mode)
+        assert.match(readFileSync(todo, "utf8"), /改门路径判定 ✅/, mode)
+        assert.equal(kit.syntheticCalls.length, noticeCount + 1)
+      }
+    })
+  } finally {
+    previous === undefined ? delete process.env.ROUTER_KIT_T_AUTO_DONE : process.env.ROUTER_KIT_T_AUTO_DONE = previous
+    __resetForTest()
+  }
+})
+
+test("P2-fix 只开 idle 通知时同父空回执合并一次，重复静默", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const names = ["ROUTER_KIT_T_COMPLETE_NOTICE", "ROUTER_KIT_T_IDLE_NOTIFY"]
+  const previous = names.map(name => process.env[name])
+  process.env[names[0]] = "0"
+  process.env[names[1]] = "1"
+  try {
+    await inFreshCwd("p2-fix-empty-batch", undefined, async () => {
+      const parent = "fix-empty-batch"
+      const records = ["ses-fix-empty-a", "ses-fix-empty-b"]
+      for (const child of records) await dispatchedChild(kit, parent, child, child)
+      const events = records.map((sessionID) => ({ sessionID, background: [], messages: [{ role: "assistant", tokens_out: 0, content: "" }] }))
+      for (const event of events) { kit.idle(event); kit.idle(event) }
+      await __settleIdleNotifyForTest()
+      assert.equal(kit.syntheticCalls.length, 1, "同父同批只发送一次")
+      assert.equal(kit.syntheticCalls[0].sessionID, parent)
+      assert.equal(kit.syntheticCalls[0].resume, undefined, "idle 后备不恢复父会话")
+      assert.match(kit.syntheticCalls[0].text, /empty-reply/)
+      for (const child of records) assert.ok(kit.syntheticCalls[0].text.includes(child), "合并后仍可识别每片")
+      assert.deepEqual(__inflightSnapshotForTest(parent).map(({ completeState }) => completeState), ["empty-reply", "empty-reply"])
+      for (const event of events) kit.idle(event)
+      await __settleIdleNotifyForTest()
+      assert.equal(kit.syntheticCalls.length, 1, "跨批重放也不重复发送")
+    })
+  } finally {
+    names.forEach((name, i) => { previous[i] === undefined ? delete process.env[name] : process.env[name] = previous[i] })
+    __resetForTest()
+  }
+})
+
+test("P2-fix2 恢复排除已绑定会话，但竞争同一个未绑定候选时不猜", async () => {
+  const kit = await boot()
+  try {
+    await inFreshCwd("p2-fix2-recover", undefined, async () => {
+      for (const competing of [false, true]) {
+        const parentID = `p2-fix2-recover-${competing}`, agent = "rt-deep"
+        const bound = `ses-bound-${competing}`, free = `ses-new-free-${competing}`
+        const dispatch = (id) => ({ ...dispatchOf(parentID, agent, `${id}\n可改文件：${id}.js`), id })
+        const first = dispatch(`bound-${competing}`)
+        kit.toolBefore(first)
+        kit.toolAfter({ ...first, result: { metadata: { sessionID: bound } } })
+        const next = dispatch(`free-${competing}`)
+        kit.toolBefore(next)
+        if (competing) kit.toolBefore(dispatch("competitor"))
+        kit.ctx.session.list = async () => ({ data: [bound, free].map(id => ({ id, agent, parentID, time: { created: Date.now() } })) })
+        kit.toolAfter({ ...next, output: "started" })
+        await new Promise(resolve => setImmediate(resolve))
+        const rows = __inflightSnapshotForTest(parentID)
+        assert.deepEqual(rows.filter(row => !row.pending).map(row => row.childSessionID).sort(), competing ? [bound] : [bound, free])
+        assert.equal(rows.filter(row => row.pending).length, competing ? 2 : 0)
+      }
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-fix2 续派后重放上一轮更早的消息也不能提交、释放、勾账或通知", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const old = process.env.ROUTER_KIT_T_AUTO_DONE
+  process.env.ROUTER_KIT_T_AUTO_DONE = "1"
+  try {
+    await inFreshCwd("p2-fix2-replay", TODO_OK, async ({ dir }) => {
+      const parent = "p2-fix2-replay", child = "ses-fix2-replay"
+      const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：plugin/router-kit-t.js"), id: "old" }
+      kit.toolBefore(event)
+      kit.toolAfter({ ...event, result: { metadata: { sessionID: child } } })
+      const todo = join(dir, ".router", "sessions", parent, "todo.md")
+      const before = readFileSync(todo, "utf8")
+      const content = "STATUS: ready\nFILES: none"
+      const messages = [{ info: { role: "assistant", id: "msg-earlier" }, content }, { role: "assistant", id: "msg-last", content }]
+      kit.idle({ sessionID: child, background: [], messages })
+      await __settleIdleNotifyForTest()
+      assert.deepEqual(__inflightSnapshotForTest(parent).map(row => [row.completeState, row.released]), [["ready", true]])
+      assert.equal(readFileSync(todo, "utf8"), before, "旧轮没有显式成功，不先勾账")
+      const notices = kit.syntheticCalls.length
+      const resume = { ...event, id: "new", input: { ...event.input, sessionID: child } }
+      kit.toolBefore(resume)
+      kit.toolAfter(resume)
+      const replay = { sessionID: child, background: [], status: "completed" }
+      for (const msg of [...messages].reverse()) {
+        kit.idle({ ...replay, messages: [structuredClone(msg)] })
+        await __settleIdleNotifyForTest()
+        const [row] = __inflightSnapshotForTest(parent)
+        const autoDoneWrites = Number(readFileSync(todo, "utf8") !== before)
+        assert.deepEqual([row.completeState, row.released, autoDoneWrites], [null, false, 0], msg.id ?? msg.info.id)
+        assert.equal(kit.syntheticCalls.length, notices)
+      }
+      kit.idle({ ...replay, messages: [...messages, { role: "assistant", id: "msg-new", time: { created: __inflightSnapshotForTest(parent)[0].at + 1 }, content }] })
+      await __settleIdleNotifyForTest()
+      assert.deepEqual(__inflightSnapshotForTest(parent).map(row => [row.completeState, row.released]), [["ready", true]])
+      assert.match(readFileSync(todo, "utf8"), /改门路径判定 ✅/)
+      assert.equal(kit.syntheticCalls.length, notices + 1)
+    })
+  } finally {
+    old === undefined ? delete process.env.ROUTER_KIT_T_AUTO_DONE : process.env.ROUTER_KIT_T_AUTO_DONE = old
+    __resetForTest()
+  }
+})
+
+test("P2-fix2 同 child、同指纹的两轮完成各保留一次，同轮重放仍静默", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  try {
+    await inFreshCwd("p2-fix2-notice", undefined, async () => {
+      for (const sameBatch of [false, true]) {
+        const parent = `p2-fix2-notice-${sameBatch}`, child = `ses-fix2-notice-${sameBatch}`
+        const first = dispatchOf(parent, "rt-deep", "同首行\n可改文件：a.js")
+        const next = { ...first, input: { ...first.input, sessionID: child } }
+        const notices = () => kit.syntheticCalls.filter(row => row.sessionID === parent)
+        for (const [index, event] of [first, next].entries()) {
+          kit.toolBefore(event)
+          kit.toolAfter({ ...event, result: { metadata: { sessionID: child } } })
+          const created = index ? __inflightSnapshotForTest(parent)[0].at + 1 : Date.now()
+          const payload = { sessionID: child, background: [], messages: [{ role: "assistant", id: `msg-${index}`, time: { created }, content: "STATUS: ready\nFILES: none" }] }
+          kit.idle(payload)
+          kit.idle(payload)
+          assert.deepEqual(__inflightSnapshotForTest(parent).map(row => [row.attempt, row.completeState, row.released]), [[1, "ready", true]])
+          if (!sameBatch) {
+            await __settleIdleNotifyForTest()
+            assert.equal(notices().length, index + 1)
+            assert.match(notices().at(-1).text, /状态=ready/)
+          }
+        }
+        await __settleIdleNotifyForTest()
+        assert.equal(notices().length, sameBatch ? 1 : 2, "同批次仍只注入一次")
+        assert.equal(notices().flatMap(row => [...row.text.matchAll(/状态=ready/g)]).length, 2, "两轮完成证据均送达")
+      }
+    })
+  } finally { __resetForTest() }
+})
+
+test("P2-fix3 续派后未观察且无时间戳的旧消息重放不得提交、释放、勾账或通知", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const old = process.env.ROUTER_KIT_T_AUTO_DONE
+  process.env.ROUTER_KIT_T_AUTO_DONE = "1"
+  try {
+    await inFreshCwd("p2-fix3-unseen-replay", TODO_OK, async ({ dir }) => {
+      const parent = "p2-fix3-replay", child = "ses-fix3-replay"
+      const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：plugin/router-kit-t.js"), id: "old" }
+      kit.toolBefore(event)
+      kit.toolAfter({ ...event, result: { metadata: { sessionID: child } } })
+      const todo = join(dir, ".router", "sessions", parent, "todo.md")
+      // 首轮只观察到末条消息（无宿主时间戳）；另一条首轮消息从未被本插件观察。
+      kit.idle({ sessionID: child, background: [], messages: [{ role: "assistant", id: "msg-first-seen", content: "STATUS: ready\nFILES: none" }] })
+      await __settleIdleNotifyForTest()
+      assert.deepEqual(__inflightSnapshotForTest(parent).map(row => [row.completeState, row.released]), [["ready", true]])
+      const notices = kit.syntheticCalls.length
+      const before = readFileSync(todo, "utf8")
+      const resume = { ...event, id: "new", input: { ...event.input, sessionID: child } }
+      kit.toolBefore(resume)
+      kit.toolAfter(resume)
+      const replay = { sessionID: child, background: [], status: "completed", success: true }
+      const cases = [
+        ["未观察旧 ID 同文", { role: "assistant", id: "msg-first-unseen", content: "STATUS: ready\nFILES: none" }],
+        ["未观察旧 ID 异文", { role: "assistant", id: "msg-first-unseen-2", content: "STATUS: ready\nFILES: none\nEVIDENCE: 未被观察的旧轮" }],
+        ["未观察无 ID 异文", { role: "assistant", content: "STATUS: ready\nFILES: none\nEVIDENCE: 无 ID 旧轮" }],
+      ]
+      for (const [label, msg] of cases) {
+        kit.idle({ ...replay, messages: [structuredClone(msg)] })
+        await __settleIdleNotifyForTest()
+        const [row] = __inflightSnapshotForTest(parent)
+        assert.deepEqual([row.completeState, row.released, Number(readFileSync(todo, "utf8") !== before)], [null, false, 0], label)
+        assert.equal(kit.syntheticCalls.length, notices, label)
+      }
+      // 新轮带宿主时间戳的回执仍正常提交、释放、勾账并通知；时间必须严格晚于续派时刻（同毫秒不算）。
+      const at = __inflightSnapshotForTest(parent)[0].at
+      kit.idle({ ...replay, messages: [{ role: "assistant", id: "msg-current", time: { created: at + 1 }, content: "STATUS: ready\nFILES: none\nEVIDENCE: 新轮" }] })
+      await __settleIdleNotifyForTest()
+      const [done] = __inflightSnapshotForTest(parent)
+      assert.deepEqual([done.completeState, done.released], ["ready", true])
+      assert.match(readFileSync(todo, "utf8"), /改门路径判定 ✅/)
+      assert.equal(kit.syntheticCalls.length, notices + 1)
+    })
+  } finally {
+    old === undefined ? delete process.env.ROUTER_KIT_T_AUTO_DONE : process.env.ROUTER_KIT_T_AUTO_DONE = old
+    __resetForTest()
+  }
+})
+
+test("P2-fix4 同毫秒旧 ready 重放被拒，被拒 payload 不污染 roundMessageIDs，新轮回执正常提交", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const old = process.env.ROUTER_KIT_T_AUTO_DONE
+  process.env.ROUTER_KIT_T_AUTO_DONE = "1"
+  try {
+    await inFreshCwd("p2-fix4-same-ms", TODO_OK, async ({ dir }) => {
+      // 场景一：首轮只观察到 waiting，同毫秒 T 续派后直接重放 createdAt === record.at 的未观察旧 ready。
+      {
+        const parent = "p2-fix4-direct", child = "ses-fix4-direct"
+        const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：plugin/router-kit-t.js"), id: "old" }
+        kit.toolBefore(event)
+        kit.toolAfter({ ...event, result: { metadata: { sessionID: child } } })
+        const todo = join(dir, ".router", "sessions", parent, "todo.md")
+        kit.idle({ sessionID: child, background: [], messages: [{ role: "assistant", id: "msg-waiting", content: "STATUS: waiting\nFILES: none" }] })
+        await __settleIdleNotifyForTest()
+        assert.deepEqual(__inflightSnapshotForTest(parent).map(r => [r.completeState, r.released]), [["waiting", true]])
+        const resume = { ...event, id: "new", input: { ...event.input, sessionID: child } }
+        kit.toolBefore(resume)
+        kit.toolAfter(resume)
+        const [current] = __inflightSnapshotForTest(parent)
+        const at = current.at
+        const notices = kit.syntheticCalls.length
+        const before = readFileSync(todo, "utf8")
+        const stale = { role: "assistant", id: "msg-old-ready", time: { created: at }, content: "STATUS: ready\nFILES: none\nEVIDENCE: 同毫秒旧轮" }
+        kit.idle({ sessionID: child, background: [], status: "completed", success: true, messages: [structuredClone(stale)] })
+        await __settleIdleNotifyForTest()
+        const [row] = __inflightSnapshotForTest(parent)
+        assert.deepEqual([row.completeState, row.released, Number(readFileSync(todo, "utf8") !== before)], [null, false, 0], "createdAt === record.at 必须被拒")
+        assert.equal(kit.syntheticCalls.length, notices, "被拒不通知")
+        assert.equal(row.roundMessageIDs?.has("msg-old-ready") ?? false, false, "被拒消息不写入 roundMessageIDs")
+        // 严格晚于 record.at 的新回执（同文、不同新 ID）仍正常提交、释放、勾账并通知。
+        kit.idle({ sessionID: child, background: [], status: "completed", success: true, messages: [{ role: "assistant", id: "msg-new-ready", time: { created: at + 1 }, content: "STATUS: ready\nFILES: none" }] })
+        await __settleIdleNotifyForTest()
+        const [done] = __inflightSnapshotForTest(parent)
+        assert.deepEqual([done.completeState, done.released], ["ready", true])
+        assert.match(readFileSync(todo, "utf8"), /改门路径判定 ✅/)
+        assert.equal(kit.syntheticCalls.length, notices + 1)
+      }
+
+      // 场景二：先发 [旧 ready（createdAt === T）, 被拒的新 ID, 已知旧 waiting] 被拒，不得把任何 ID 灌进
+      // roundMessageIDs；随后去掉时间戳重放旧 ready 仍须被拒。
+      {
+        const parent = "p2-fix4-pollute", child = "ses-fix4-pollute"
+        const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：plugin/router-kit-t.js"), id: "old" }
+        kit.toolBefore(event)
+        kit.toolAfter({ ...event, result: { metadata: { sessionID: child } } })
+        const todo = join(dir, ".router", "sessions", parent, "todo.md")
+        const knownWaiting = { role: "assistant", id: "msg-known-waiting", content: "STATUS: waiting\nFILES: none" }
+        kit.idle({ sessionID: child, background: [], messages: [structuredClone(knownWaiting)] })
+        await __settleIdleNotifyForTest()
+        const resume = { ...event, id: "new", input: { ...event.input, sessionID: child } }
+        kit.toolBefore(resume)
+        kit.toolAfter(resume)
+        const [current] = __inflightSnapshotForTest(parent)
+        const at = current.at
+        const notices = kit.syntheticCalls.length
+        const before = readFileSync(todo, "utf8")
+        const staleTimed = { role: "assistant", id: "msg-old-ready", time: { created: at }, content: "STATUS: ready\nFILES: none\nEVIDENCE: 旧轮 ready" }
+        const newButRejected = { role: "assistant", id: "msg-new-in-rejected", time: { created: at + 1 }, content: "STATUS: ready\nFILES: none\nEVIDENCE: 被拒载荷" }
+        kit.idle({ sessionID: child, background: [], status: "completed", success: true, messages: [structuredClone(staleTimed), structuredClone(newButRejected), structuredClone(knownWaiting)] })
+        await __settleIdleNotifyForTest()
+        let [row] = __inflightSnapshotForTest(parent)
+        assert.deepEqual([row.completeState, row.released, Number(readFileSync(todo, "utf8") !== before)], [null, false, 0], "含已知旧 waiting 的载荷整体被拒")
+        assert.equal(kit.syntheticCalls.length, notices)
+        assert.equal(row.roundMessageIDs?.size ?? 0, 0, "被拒 payload 不得灌注 roundMessageIDs")
+        for (const [label, msg] of [
+          ["去掉时间戳的旧 ready", { role: "assistant", id: "msg-old-ready", content: "STATUS: ready\nFILES: none\nEVIDENCE: 旧轮 ready" }],
+          ["被拒载荷中的新 ID 去时间戳", { role: "assistant", id: "msg-new-in-rejected", content: "STATUS: ready\nFILES: none\nEVIDENCE: 被拒载荷" }],
+        ]) {
+          kit.idle({ sessionID: child, background: [], status: "completed", success: true, messages: [structuredClone(msg)] })
+          await __settleIdleNotifyForTest()
+          row = __inflightSnapshotForTest(parent)[0]
+          assert.deepEqual([row.completeState, row.released, Number(readFileSync(todo, "utf8") !== before)], [null, false, 0], label)
+          assert.equal(kit.syntheticCalls.length, notices, label)
+        }
+        // 随后真正晚于续派时刻的新回执仍正常提交、释放、勾账并通知。
+        kit.idle({ sessionID: child, background: [], status: "completed", success: true, messages: [{ role: "assistant", id: "msg-fresh", time: { created: at + 2 }, content: "STATUS: ready\nFILES: none" }] })
+        await __settleIdleNotifyForTest()
+        const [done] = __inflightSnapshotForTest(parent)
+        assert.deepEqual([done.completeState, done.released], ["ready", true])
+        assert.match(readFileSync(todo, "utf8"), /改门路径判定 ✅/)
+        assert.equal(kit.syntheticCalls.length, notices + 1)
+      }
+
+      // 场景三：本轮带时间戳证据（createdAt > record.at）观察过的 ID，后续省略时间戳的回执仍被认可。
+      {
+        const parent = "p2-fix4-observed", child = "ses-fix4-observed"
+        const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：plugin/router-kit-t.js"), id: "old" }
+        kit.toolBefore(event)
+        kit.toolAfter({ ...event, result: { metadata: { sessionID: child } } })
+        const resume = { ...event, id: "new", input: { ...event.input, sessionID: child } }
+        kit.toolBefore(resume)
+        kit.toolAfter(resume)
+        const at = __inflightSnapshotForTest(parent)[0].at
+        kit.idle({ sessionID: child, background: [], status: "completed", success: true, messages: [
+          { info: { role: "assistant", id: "msg-observed", time: { created: at + 1 } }, content: "STATUS: ready\nFILES: none" },
+          { role: "assistant", id: "msg-observed", content: "STATUS: ready\nFILES: none\nEVIDENCE: 同 ID 省略时间戳" },
+        ] })
+        await __settleIdleNotifyForTest()
+        const [done] = __inflightSnapshotForTest(parent)
+        assert.deepEqual([done.completeState, done.released], ["ready", true], "本轮时间戳证据观察过的 ID 省略时间戳仍提交")
+        assert.equal(done.roundMessageIDs?.has("msg-observed"), true)
+      }
+    })
+  } finally {
+    old === undefined ? delete process.env.ROUTER_KIT_T_AUTO_DONE : process.env.ROUTER_KIT_T_AUTO_DONE = old
+    __resetForTest()
+  }
+})
+
+test("P2-fix4 IDLE_RELEASE=0 时已收完整回执未释放，后端在途计数仍为 1", async () => {
+  const { __settleIdleNotifyForTest } = await import("../plugin/router-kit-t.js")
+  const kit = await boot()
+  const previous = process.env.ROUTER_KIT_T_IDLE_RELEASE
+  process.env.ROUTER_KIT_T_IDLE_RELEASE = "0"
+  try {
+    await inFreshCwd("p2-fix4-release0", TODO_OK, async () => {
+      const parent = "p2-fix4-release0", child = "ses-fix4-release0"
+      const event = { ...dispatchOf(parent, "rt-deep", "#1 工作\n可改文件：plugin/router-kit-t.js"), id: "old" }
+      kit.toolBefore(event)
+      kit.toolAfter({ ...event, result: { metadata: { sessionID: child } } })
+      assert.equal(__inflightCountForTest(parent), 1)
+      kit.idle({ sessionID: child, background: [], status: "completed", messages: [{ role: "assistant", id: "msg-r0", time: { created: Date.now() }, content: "STATUS: ready\nFILES: none" }] })
+      await __settleIdleNotifyForTest()
+      const [row] = __inflightSnapshotForTest(parent)
+      assert.deepEqual([row.completeState, Boolean(row.released)], ["ready", false], "开关为 0 时收到回执但不释放")
+      assert.equal(__inflightCountForTest(parent), 1, "后端 inflightCount 仍计 1 个在飞")
+    })
+  } finally {
+    previous === undefined ? delete process.env.ROUTER_KIT_T_IDLE_RELEASE : process.env.ROUTER_KIT_T_IDLE_RELEASE = previous
+    __resetForTest()
+  }
+})
+
 test("execute.after 自动 progress：仅记录 rt-* 子会话，支持关闭、截断与无目录 fail-open", async () => {
   const previous = process.env.ROUTER_KIT_T_AUTO_PROGRESS
   delete process.env.ROUTER_KIT_T_AUTO_PROGRESS

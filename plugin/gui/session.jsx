@@ -16,7 +16,45 @@ const sources = {
 export const describeDecision = (d) =>
   d ? [sources[d.source] || d.source, d.tier].filter(Boolean).join(" · ") : "尚无本轮判定"
 const clock = (at) => new Date(at).toLocaleTimeString()
-const running = (t) => ["执行中", "派发中", "超预算，未确认停止"].includes(t.state)
+const taskState = (t) => {
+  if (t.completeState === "empty-reply" || t.state === "空回复") return "空回复"
+  if (t.completeState === "failed" || t.completeState === "failed(invalid-receipt)") return "失败"
+  switch (t.dispatchState) {
+    case "requested": return "派发中"
+    case "running": return "执行中"
+    case "receipt_received": return "待验收"
+    case "failed": return "失败"
+    case "cancel_requested": return "取消中"
+    case "cancel_confirmed": return "已取消"
+    case "unknown": return "未知"
+  }
+  switch (t.taskState) {
+    case "pending": return "派发中"
+    case "running": return "执行中"
+    case "blocked": return "受阻"
+    case "failed": return "失败"
+    case "cancelled": return "已取消"
+    case "succeeded": return "账本已完成"
+    case "superseded": return "已取代"
+  }
+  return t.state || "待确认"
+}
+const legacyInFlight = (t) => ["执行中", "派发中", "超预算，未确认停止"].includes(t.state)
+const hasMachineState = (t) => t.dispatchState !== undefined || t.taskState !== undefined || t.completeState !== undefined
+const released = (t) => t.state === "已释放，待核对"
+// 与后端 inflightCount 同口径：只有已释放项（旧标签）不算在途；带 completeState 但未释放
+// （如 ROUTER_KIT_T_IDLE_RELEASE=0）仍按 Dispatch 观测计入在途。
+const settled = (t) => released(t)
+// Dispatch 观测决定在途计数；回执和取消请求都不是已确认停止。
+const inFlight = (t) => !settled(t) && (t.dispatchState !== undefined
+  ? ["requested", "running", "receipt_received", "cancel_requested", "unknown"].includes(t.dispatchState)
+  : hasMachineState(t) ? t.taskState === "running" : legacyInFlight(t))
+const stoppable = (t) => !!t.childID && !released(t) && taskState(t) !== "空回复" &&
+  (t.canStop === true || (t.canStop === undefined && !hasMachineState(t) && legacyInFlight(t)))
+const taskRank = (t) => ["失败", "受阻", "空回复", "未知"].includes(taskState(t)) ? 0
+  : settled(t) ? 2 : inFlight(t) ? 0 : 1
+const visibleTasks = (tasks = []) => tasks.filter((t) => !["待确认", "账本已完成"].includes(taskState(t)))
+  .sort((a, b) => taskRank(a) - taskRank(b)).slice(0, 5)
 
 export function registerSession(ctx) {
   const ui = ctx.ui
@@ -72,22 +110,16 @@ export function registerSession(ctx) {
         off?.()
       })
     })
-    const visibleTasks = () => snapshot()?.tasks.filter((t) => t.state !== "待确认") ?? []
-    const active = () => visibleTasks().filter(running)
+    const displayed = () => visibleTasks(snapshot()?.tasks)
+    const active = () => (snapshot()?.tasks || []).filter(inFlight)
     const title = () => {
       if (error()) return "Router · 未连接"
       const d = snapshot()?.decision
       const label = props.compact ? d?.tier || "Router" : d ? describeDecision(d) : "Router"
-      const warning = snapshot()?.tasks.find((t) => t.state === "空回复" || t.state.startsWith("超预算"))
-      const unread = snapshot()?.notices?.[0]
-      return [
-        label,
-        warning ? warning.state.split("，")[0] : active().length ? `${active().length} 在途` : "",
-        unread && /空回复|未确认停止|重启失败|无法自动重启/.test(unread.text) && !warning ? "有提醒" : "",
-      ]
-        .filter(Boolean)
-        .join(" · ")
+      const count = active().length
+      return !props.compact && count ? `${label} · ${count} 在途` : label
     }
+    const notices = () => (snapshot()?.notices || []).filter((n) => n.text?.startsWith("主模型不可用："))
     function show() {
       const session = props.session,
         sessionID = session.id
@@ -136,33 +168,29 @@ export function registerSession(ctx) {
             }}
           >
             <Show when={error()}>
-              <p role="alert">快照读取失败，显示上次结果：{error()}</p>
+              <p role="alert">快照读取失败，显示上次结果。</p>
             </Show>
             <Show when={snapshot()?.decision} fallback={<p>本轮尚未返回判定。使用 Default 启用自动选档。</p>}>
               {(d) => (
                 <>
                   <strong>{describeDecision(d())}</strong> · 第 {d().turn} 轮 · {d().ms} ms
                   <p>
-                    请求模型：{d().model} · {d().judge ? `判官：${d().judge}（${d().path}）` : "本轮未调用判官"}{" "}
-                    {d().why}
+                    请求模型：{d().model} · {d().judge ? `判官：${d().judge}` : "本轮未调用判官"}
                   </p>
                 </>
               )}
             </Show>
-            <Show when={snapshot() && !visibleTasks().length && !snapshot().notices.length}>
+            <Show when={snapshot() && !displayed().length && !notices().length}>
               <p style={{ opacity: 0.75, "margin-top": "12px" }}>当前没有编排任务。</p>
             </Show>
-            <Show when={visibleTasks().length}>
+            <Show when={displayed().length}>
               <h3>编排任务</h3>
-              <For each={visibleTasks()}>
+              <For each={displayed()}>
                 {(t) => (
                   <div style={{ padding: "8px 0" }}>
-                    <strong>{t.state}</strong> · {t.label} · {t.agent}{" "}
+                    <strong>{taskState(t)}</strong> · {t.label} · {t.agent}{" "}
                     {t.ageMs ? `· ${Math.floor(t.ageMs / 1000)} 秒` : ""}
-                    <Show when={t.progress}>
-                      <p>{t.progress}</p>
-                    </Show>
-                    <Show when={t.childID && running(t)}>
+                    <Show when={stoppable(t)}>
                       <ui.Button
                         size="small"
                         disabled={!!busy()}
@@ -191,13 +219,14 @@ export function registerSession(ctx) {
                 </ui.Button>
               </Show>
             </Show>
-            <For each={snapshot()?.notices}>
+            <For each={notices()}>
               {(n) => (
                 <p>
                   {clock(n.at)} · {n.text}
                 </p>
               )}
             </For>
+            <For each={(snapshot()?.issues || []).slice(0, 2)}>{(issue) => <p>{issue.title || "提醒"}</p>}</For>
           </div>
         </ui.Dialog>
       ))

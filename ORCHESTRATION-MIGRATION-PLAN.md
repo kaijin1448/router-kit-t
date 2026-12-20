@@ -8,6 +8,8 @@
 
 本方案仅供设计评审：**不包含源码实现、发布或默认配置切换**。任何阶段在行为测试与真实 OpenCode 宿主验证未通过前，不得切换默认行为。
 
+> **实施进度（2026-12-20 更新）**：阶段 0、阶段 1 已完成并通过独立验收（详见 §11 表「实施状态」列与 §14）；另按用户指示删除了 worker 模型回退链与共用兜底并补「主模型不可用」可见通知（不在原方案范围，见 §14.3）。阶段 2 已完成（见 §14.5）；阶段 3–5 未开始。
+
 ## 2. 现状审计：事实、推断、未知
 
 ### 已证实
@@ -100,14 +102,14 @@
 
 下表文件范围是实施时的限定候选，新增文件只有在该阶段设计确认后才使用；如需改其他文件，先重新评审范围。源码行号是当前审计锚点，实施前重新定位。每阶段均需可单独回滚，不能回滚已产生的外部副作用。
 
-| 阶段 | 目标与限定文件范围 | 依赖 | 验收证据 | 回滚 |
-|---|---|---|---|---|
-| 0 | 修一致性：`plugin/router-kit-t.js`、`test/router-kit-t.test.mjs`；必要时同目录新增专用行为测试 | 无 | inherit/op/tier 的根别名与会话读取一致；两会话隔离、原根数据保留、缺 sessionID、普通路径、worker 保护及失败路径；先构造失败测试并确认红，再修复变绿；宿主复现真实读写 | 恢复该阶段代码与测试；不删除或覆盖任何既有账本。 |
-| 1 | 梳理最小模型与唯一来源：`plugin/router-kit-t.js`、`test/router-kit-t.test.mjs`；必要时新增 `test/orchestration-model.test.mjs` | 0 | 用真实可观察输入输出验证 Task/Dispatch 关联、依赖、同层并发、文件冲突、状态转换与重试代次；无双写竞争 | 关闭新增能力或回退实现；保留可读旧数据。 |
-| 2 | 关联真实子会话、回执与可见状态：`plugin/router-kit-t.js`、`test/router-kit-t.test.mjs`，以及确认后的现有 `session.jsx` 实际路径；必要时新增专用测试 | 1 | 宿主中并发子会话分别关联正确 Task；空回执和迟到重复事件不误成功；UI/RPC 与规范状态一致，通知合并；保留截图或交互记录 | 回退投影与关联改动，保留原始记录并恢复旧入口。 |
-| 3 | 取消、失联、恢复：`plugin/router-kit-t.js`、`test/router-kit-t.test.mjs`；必要时新增 `test/orchestration-recovery.test.mjs` | 2 | 宿主故障注入：超时但仍运行、取消未确认、idle/background 分歧、重启、事件重复/缺失、空回执和需求更正；unknown 不自动重派、不误释放冲突约束 | 关闭新恢复逻辑并回退；对不确定的在途任务保守保留人工核对。 |
-| 4 | 仅在现有记录不足以可靠恢复或传递决策时评估持久事件账、收件箱/决策门；先提交单独设计；候选 `plugin/router-kit-t.js`、`test/` 及经评审新增持久化模块 | 3 的可复现反例 | 列出替代方案、失败反例、数据保留/损坏/升级与恢复测试；没有必要性证据则不实施 | 新格式不覆盖旧数据；禁用新入口，按已验证的兼容读取策略回退。 |
-| 5 | 评估嵌套 worker/worktree：`plugin/`、`agents/`、`test/` 内具体文件另行审批 | 3，必要时 4 | 证实宿主能力、权限传递、并发冲突、清理和失败隔离；无需求或证据则不实施 | 默认关闭；仅清理本阶段明确创建且确认无活动使用者的资源。 |
+| 阶段 | 目标与限定文件范围 | 依赖 | 验收证据 | 回滚 | 实施状态 |
+|---|---|---|---|---|---|
+| 0 | 修一致性：`plugin/router-kit-t.js`、`test/router-kit-t.test.mjs`；必要时同目录新增专用行为测试 | 无 | inherit/op/tier 的根别名与会话读取一致；两会话隔离、原根数据保留、缺 sessionID、普通路径、worker 保护及失败路径；先构造失败测试并确认红，再修复变绿；宿主复现真实读写 | 恢复该阶段代码与测试；不删除或覆盖任何既有账本。 | **已完成**：代码 + 回归测试（run-M0 系列）通过；宿主实机读写记录缺（未单独复现，见 §14.2）。 |
+| 1 | 梳理最小模型与唯一来源：`plugin/router-kit-t.js`、`test/router-kit-t.test.mjs`；必要时新增 `test/orchestration-model.test.mjs` | 0 | 用真实可观察输入输出验证 Task/Dispatch 关联、依赖、同层并发、文件冲突、状态转换与重试代次；无双写竞争 | 关闭新增能力或回退实现；保留可读旧数据。 | **已完成**：`test/orchestration-model.test.mjs` 11/11，独立验收通过（见 §14.1）。 |
+| 2 | 关联真实子会话、回执与可见状态：`plugin/router-kit-t.js`、`test/router-kit-t.test.mjs`，以及确认后的现有 `session.jsx` 实际路径；必要时新增专用测试 | 1 | 宿主中并发子会话分别关联正确 Task；空回执和迟到重复事件不误成功；UI/RPC 与规范状态一致，通知合并；保留截图或交互记录 | 回退投影与关联改动，保留原始记录并恢复旧入口。 | **已完成**：7 文件实现 + 行为测试 518/518；独立验收核心条款通过，残余非默认 IDLE_RELEASE=0 / 人为墙钟回拨记已知限制（见 §14.5）；本机宿主 3.6.1 已部署、重启加载并完成并发子会话关联交互记录。 |
+| 3 | 取消、失联、恢复：`plugin/router-kit-t.js`、`test/router-kit-t.test.mjs`；必要时新增 `test/orchestration-recovery.test.mjs` | 2 | 宿主故障注入：超时但仍运行、取消未确认、idle/background 分歧、重启、事件重复/缺失、空回执和需求更正；unknown 不自动重派、不误释放冲突约束 | 关闭新恢复逻辑并回退；对不确定的在途任务保守保留人工核对。 | 未开始。部分能力已在阶段 1 落地（unknown 保留、取消状态枚举），完整恢复流未做。 |
+| 4 | 仅在现有记录不足以可靠恢复或传递决策时评估持久事件账、收件箱/决策门；先提交单独设计；候选 `plugin/router-kit-t.js`、`test/` 及经评审新增持久化模块 | 3 的可复现反例 | 列出替代方案、失败反例、数据保留/损坏/升级与恢复测试；没有必要性证据则不实施 | 新格式不覆盖旧数据；禁用新入口，按已验证的兼容读取策略回退。 | 未开始。 |
+| 5 | 评估嵌套 worker/worktree：`plugin/`、`agents/`、`test/` 内具体文件另行审批 | 3，必要时 4 | 证实宿主能力、权限传递、并发冲突、清理和失败隔离；无需求或证据则不实施 | 默认关闭；仅清理本阶段明确创建且确认无活动使用者的资源。 | 未开始。 |
 
 ## 12. 测试与证据策略
 
@@ -123,3 +125,45 @@
 - **宿主能力风险**：取消、事件与恢复能力未实测。若不能可靠确认终态，保留保守限制并说明影响，不为顺滑体验牺牲安全。
 - **停止/回滚条件**：隔离被突破、重复写入、旧数据损坏、状态误报成功/停止、权限扩大或回滚不可验证时立即停止该阶段、禁用新路径并保留证据；不自动删除受影响数据。
 - **未决项**：一个会话内 Run 的标识与切换方式；现有数据是否跨重启足够；宿主可验证终态与取消能力；未知范围任务的粒度；通知合并窗口；是否需要持久收件箱、事件账、嵌套及 worktree。每项在对应阶段用具体反例和宿主证据决策，不在此预设答案。
+
+## 14. 实施进度（2026-12-20 更新）
+
+### 14.1 阶段 0：账本路径一致性（已完成）
+
+- `plugin/router-kit-t.js`：`routerGateChain` 在 inherit 模式下对 `edit`/`apply_patch` 也做账本作用域与守卫检查；宿主确认的根 router（`confirmedRootRouters`）写根账本别名时重定向到会话账本；缺 sessionID 写根/会话账本拒绝；`ledgerScopeVerdict` / `workerLedgerVerdict` / `ledgerGuardVerdict` 收录 `EDIT_TOOLS` 与 `apply_patch`；`readTodoPlan` 返回 `text` 与 `blocks`；`planLocator` 支持多表显式片号绑定（带 `blockOrdinal`，不猜）；`orchestrationVerdict`、`planGateVerdict` 共用同一次定位结果。
+- 行为测试：`test/router-kit-t.test.mjs` 的 `run-M0` 系列（inherit/op/tier 根别名与会话读取一致、两会话隔离、缺身份、普通路径、worker 保护）、多表显式派工身份绑定及真派重读、ledger②b/③。
+- 未闭环：宿主实机读写未单独复现（只有单测 + 伪宿主 harness）。
+
+### 14.2 阶段 1：最小 Run/Task/Dispatch 模型与唯一状态来源（已完成）
+
+- 权威来源：Task 意图 = 会话账本 `todo.md` 行；Dispatch 观测 = 进程内 `inflight` 记录；不新增盘上状态文件，不把 Dispatch 写回账本。
+- 新增（`plugin/router-kit-t.js`）：`taskKeyOf`（`<blockOrdinal>:<sliceId>`）、`dispatchState`（7 态枚举：requested / running / receipt_received / failed / cancel_requested / cancel_confirmed / unknown）、`deriveTaskState`、`unfinishedDeps`、`buildOrchestrationView`、`nextTaskAttempt` 与 `taskAttempts` 代次表。
+- 行为变化：`pruneInflight` 过判死线的正式记录改标 `unknown`（不删、释放并发名额、仍占文件冲突）；`inflightCount` / `sweepInflight` 跳过 unknown；`releaseInflightByChild` 不把 unknown 的迟到 idle 当停止证明；`releaseInflightByConfirmedChild` 把 unknown 升级为 cancel_confirmed；`notifyCompleteToParent` 拒收 superseded/unknown 回执；`routerCancelSessions` 标 cancel_requested；`routerInflightListing` 改读 `buildOrchestrationView`（只增字段）；失败回执记录以 `released` 保留证据；`cancelled` 回执映射 cancel_confirmed。
+- 行为测试：新增 `test/orchestration-model.test.mjs`（11 条：关联、转换与重复 idle、超时 unknown、取消、代次、依赖 blocked、并发上限、文件冲突、无第二源、failed 回执、纯函数边界）→ 11/11。
+- 未闭环：inflight 仅内存态（重启即失），按计划留给阶段 3/4 的反例决策；宿主实机端到端未做。
+
+### 14.3 方案外变更：删除 worker 模型回退链与共用兜底，补主模型不可用通知
+
+- 用户要求：worker 模型必须严格按「主模型(不可用) → 回退链(不可用) → 共用兜底(不可用) → 通知用户」；做不到就删除回退与兜底。
+- 核实结论：宿主 `experimental.model.resolve` 仅承诺同一 provider 内换模型；`SessionRetry` 的 model 只读、decision 只有 retry/delay；原运行时降级只能改 agent 绑定并对**新**子会话生效，无法在同一失败请求内切换。原实现还存在：共用兜底只补单主模型角色、链尾隐式 `inherit` 导致全链耗尽静默跟随会话且无用户通知。→ 按用户条件走删除分支。
+- 已删除：`commonFallback` 合并、多 rung 解析与隐式 inherit 链尾、死模型标记、失败计数、`demoteAgentModel`、运行时降级钩子、只服务降级的自愈；`rpc.js` 的 chains/modes/tail/fallback 字段；设置页「回退方式」「共用兜底」入口（`gui.jsx` / `init.js`，并重建 `gui-experimental.cjs`）；`test/agent-heal.test.mjs`。保留：主模型绑定（单值）、显式跟随会话（空/`inherit`）、网络退避 `handleRetry`、续跑修复。
+- 数据迁移：载入 `models.v1` 时幂等迁移——每角色只保留主模型（旧数组取第一项、空/`inherit` 视为跟随会话），丢弃 `commonFallback` 与尾链，保留 `workerVariants` 与未知字段。
+- 新增：`modelUnavailableText` / `notifyModelUnavailable`，绑定期（格式无效 / 不在运行时清单 / pending 耗尽）与运行时（`probeVerdict` 判 unavailable：401/403/404、模型缺失 400/5xx、配额耗尽 429）两路经 `session.synthetic` + session-status notice 通知，键 = 会话+角色+ref+原因，只发一次；`probeVerdict` 保留，仅用于不可用判定，不再驱动降级。
+
+### 14.4 交付状态与下一步
+
+- 测试：全量 `npm test` 488/488（0 fail / 0 skipped），`test/orchestration-model.test.mjs` 11/11；独立验收通过（首轮仅 GUI 搜索词残留，修复后复验 pass）。
+- 提交与部署：`2a56893 feat: orchestration model phase 1, drop model fallback, notify unavailable primary` 已推送 origin/main；已安装到本地 OpenCode 配置目录并重启加载（插件日志 `hook registered: retry (network backoff, model notice)`；`models.v1` 载入已迁移为主模型单值）。
+- 未做：GUI 视觉目检与宿主实机编排旅程截图（阶段 2 一并补）；阶段 2 已完成（见 §14.5）；阶段 3–5 未开始。
+
+### 14.5 阶段 2：关联真实子会话、回执与可见状态（已完成）
+
+- 改动摘要（按文件）：
+  - `plugin/router-kit-t.js`：强标识优先关联、显式冲突不回退、弱匹配要求唯一且无竞争、基线原子迁移、重复 after 幂等；`handleIdle` 先核有效尝试与 background 再分类保存回执、空回执门、限定自动勾账、项目通知合并与释放；续派轮次守卫要求严格晚于续派时刻或本轮已观察消息 ID，否则保守拒绝；`sessionSnapshot` 改读 `buildOrchestrationView` 统一投影（owner 隔离、无关联记录、进度、账本路径，按 `taskKey` + 当前 attempt 合并）；通知按父会话合并、同事件循环 `sessionChanged` 归并、按任务/轮次/语义去重；`releaseInflightByChild` 保留证据。
+  - `plugin/rpc.js`：`getSessionStatus` 的 tasks 新增可选字段 `taskKey` / `attempt` / `taskState` / `dispatchState` / `completeState` / `canStop`。
+  - `plugin/gui/init.js` + `plugin/gui/session.jsx` + `plugin/gui-experimental.cjs`：窗口按机器状态展示派发 / 执行 / 待验收 / 空回复 / 失败 / 受阻 / 取消 / 未知，`canStop` 驱动停止按钮，异常优先五项上限；头部在途计数与后端一致且仅已释放不计；兼容旧快照；不泄露路径 / 通知 / 回执原文。
+  - `test/router-kit-t.test.mjs` + `test/gui-bundle.test.mjs`：P2-bind / P2-receipt / P2-view / P2-window / P2-fix / P2-fix2 / P2-fix3 / P2-fix4 行为测试。
+  - `agents/router.md`、`agents/rt-verifier.md`、`commands/fanout.md`：验收只按封闭条款、不为了验收而验收、同任务默认一轮。
+- 测试：全量 `npm test` 518 pass / 0 fail / 0 skip；`test/orchestration-model.test.mjs` 11/11。
+- 验收结果与已知限制：独立验收多轮发现并修复的反例（并发关联、迟到回执、旧轮消息重放、GUI 状态与计数、通知合并）；剩余两条已知限制：① 宿主墙钟回拨可让旧消息看似晚于续派（未纳入非单调时间防护，交给阶段 3/4 恢复设计）；② `IDLE_RELEASE=0` 非默认模式下 failed/cancelled 未释放回执的窗口在途计数与 `router_inflight` count（含已释放诊断行）口径差。按新验收政策记已知限制，不开修复轮。
+- 宿主验证：本机宿主 3.6.1 安装（`install:oc` + `verify:oc` 通过、逐文件 `cmp` 一致，唯一差异为按设计生成的 `package.json`）；`restart-oc.mjs` 重启后日志显示 `router-kit-t v3.6.1 loaded` 且 hooks 注册；实机并发旅程：同批两片 `rt-scout` 新会话同时派出，`router_inflight` 显示 child A ↔ taskKey `1:18`、child B ↔ taskKey `1:19`（`attempt=1`、`state=running`、无串绑），两片回执分别 `mark=JOURNEY-MARK-A` / `JOURNEY-MARK-B`。交互记录保留在会话账本，此文档只写脱敏摘要。

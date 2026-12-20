@@ -52,6 +52,45 @@ module.exports = plugin.defineWindow((ctx) => {
     return chosen == null ? undefined : chosen === "__none__" ? "" : chosen
   }
   const roleNames = { router: "主对话", "rt-advisor": "顾问", "rt-scout": "侦察", "rt-builder": "执行", "rt-verifier": "验收" }
+  const taskState = (t) => {
+    if (t.completeState === "empty-reply" || t.state === "空回复") return "空回复"
+    if (t.completeState === "failed" || t.completeState === "failed(invalid-receipt)") return "失败"
+    switch (t.dispatchState) {
+      case "requested": return "派发中"
+      case "running": return "执行中"
+      case "receipt_received": return "待验收"
+      case "failed": return "失败"
+      case "cancel_requested": return "取消中"
+      case "cancel_confirmed": return "已取消"
+      case "unknown": return "未知"
+    }
+    switch (t.taskState) {
+      case "pending": return "派发中"
+      case "running": return "执行中"
+      case "blocked": return "受阻"
+      case "failed": return "失败"
+      case "cancelled": return "已取消"
+      case "succeeded": return "账本已完成"
+      case "superseded": return "已取代"
+    }
+    return t.state || "待确认"
+  }
+  const legacyInFlight = (t) => ["执行中", "派发中", "超预算，未确认停止"].includes(t.state)
+  const hasMachineState = (t) => t.dispatchState !== undefined || t.taskState !== undefined || t.completeState !== undefined
+  const released = (t) => t.state === "已释放，待核对"
+  // 与后端 inflightCount 同口径：只有已释放项（旧标签）不算在途；带 completeState 但未释放
+  // （如 ROUTER_KIT_T_IDLE_RELEASE=0）仍按 Dispatch 观测计入在途。
+  const settled = (t) => released(t)
+  // Dispatch 观测决定在途计数；回执和取消请求都不是已确认停止。
+  const inFlight = (t) => !settled(t) && (t.dispatchState !== undefined
+    ? ["requested", "running", "receipt_received", "cancel_requested", "unknown"].includes(t.dispatchState)
+    : hasMachineState(t) ? t.taskState === "running" : legacyInFlight(t))
+  const stoppable = (t) => !!t.childID && !released(t) && taskState(t) !== "空回复" &&
+    (t.canStop === true || (t.canStop === undefined && !hasMachineState(t) && legacyInFlight(t)))
+  const taskRank = (t) => ["失败", "受阻", "空回复", "未知"].includes(taskState(t)) ? 0
+    : settled(t) ? 2 : inFlight(t) ? 0 : 1
+  const visibleTasks = (tasks = []) => tasks.filter((t) => !["待确认", "账本已完成"].includes(taskState(t)))
+    .sort((a, b) => taskRank(a) - taskRank(b)).slice(0, 5)
   const variantModel = (id) => {
     const ref = state.map.bindingRefs?.[id]
     if (!ref?.providerID || !ref?.id) return undefined
@@ -172,7 +211,7 @@ module.exports = plugin.defineWindow((ctx) => {
     if (props.active !== false && `${props.directory || ""}\n${props.sessionId || ""}` !== sessionKey) task.defer(() => selectSession(props.sessionId, props.directory))
     return view.Memo("router-header", `${props.directory}:${props.sessionId}:${props.compact}:${changed.Version()}`, () => {
       const current = `${props.directory || ""}\n${props.sessionId || ""}` === sessionKey ? session : null
-      const decision = current?.decision, active = (current?.tasks || []).filter((t) => ["执行中", "派发中", "超预算，未确认停止"].includes(t.state)).length
+      const decision = current?.decision, active = (current?.tasks || []).filter(inFlight).length
       const label = decision ? (props.compact ? decision.tier : `${SOURCE_LABEL[decision.source] || decision.source || "判定"} · ${decision.tier}`) : "Router"
       return ui.button({ text: `${label}${!props.compact && active ? ` · ${active} 在途` : ""}`, variant: "ghost", size: "small", onPress: view.Handler(() => { if (`${props.directory || ""}\n${props.sessionId || ""}` === sessionKey) void refreshSession(props.sessionId, props.directory); else selectSession(props.sessionId, props.directory); dialog.Open("session", { sessionId: props.sessionId, directory: props.directory }) }) })
     })
@@ -186,19 +225,18 @@ module.exports = plugin.defineWindow((ctx) => {
       for (const notice of current?.notices || []) {
         if (notice.text?.startsWith("主模型不可用：")) nodes.push(text(notice.text))
       }
-      const active = (current?.tasks || []).filter((t) => ACTIVE.has(t.state)).slice(0, 5)
-      for (const task of active) {
-        const children = [text(`${task.label || task.agent} · ${task.state}`)]
-        if (task.childID) children.push(ui.button({ text: "停止", size: "small", variant: "ghost", onPress: view.Handler(async () => {
+      for (const task of visibleTasks(current?.tasks)) {
+        const children = [text(`${task.label || task.agent} · ${taskState(task)}`)]
+        if (stoppable(task)) children.push(ui.button({ text: "停止", size: "small", variant: "ghost", onPress: view.Handler(async () => {
           if (!await dialog.ConfirmAsync({ title: "停止任务？", body: task.label || task.agent, destructive: true })) return
           try { await rpc("stopWorker", { sessionID: sessionId, childID: task.childID }, directory); await refreshSession(sessionId, directory) } catch (e) { fail(e) }
         }) }))
         nodes.push(ui.row({ gap: 8, w: "full" }, children))
       }
       for (const issue of (current?.issues || []).slice(0, 2)) nodes.push(text(issue.title || "提醒"))
-      nodes.push(ui.text(`账本：${current?.ledger || "暂无"}`, { size: 12, color: "text-weak", truncate: true }))
+      nodes.push(ui.text(`账本：${current?.ledger?.split(/[\\/]/).pop() || "暂无"}`, { size: 12, color: "text-weak", truncate: true }))
       nodes.push(ui.row({ gap: 8, justify: "end", w: "full" }, [ui.button({ text: "刷新", size: "small", onPress: view.Handler(() => refreshSession(sessionId, directory)) }), ui.button({ text: "打开设置", size: "small", onPress: view.Handler(() => { dialog.Close(); layout.OpenSettings("router-kit-t") }) })]))
-      if (state.error) nodes.push(text(`错误：${state.error}`))
+      if (state.error) nodes.push(text("Router 操作失败"))
       return ui.col({ gap: 10, pad: 16 }, nodes)
     })
   } })
