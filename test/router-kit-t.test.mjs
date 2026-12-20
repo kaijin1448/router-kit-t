@@ -384,7 +384,7 @@ async function boot(options = {}) {
     resolve: (event) => hooks.get("experimental.model.resolve")(event),
     context: (event) => hooks.get("context")(event),
     toolBefore: (event) => {
-      mirrorScopedLedger(event?.sessionID)
+      if (!event?.fixtureNoMirror) mirrorScopedLedger(event?.sessionID)
       // Default-on prefix gate: legacy test dispatches without a tag represent valid [exec] work.
       const prompt = String(event?.input?.prompt ?? "")
       // 每次派活都带一个序号，见上面 bootSeq 的注释：fixture 文本相同，指纹必须不同。
@@ -512,6 +512,108 @@ test("context 工具结果截断：短结果、长结果、错误、图片/结�
  * ------------------------------------------------------------------------------------------- */
 const TODO_HEADER = "| # | 片 | worker | 可改文件 | 批次 | 依赖 |"
 const TODO_SEP = "| --- | --- | --- | --- | --- | --- |"
+
+for (const mode of ["default", "inherit", "op", "tier"]) {
+  test(`run-M0 ${mode} 会话账本别名与隔离`, async () => {
+    const old = process.env.ROUTER_KIT_T_EXEC_MODE
+    if (mode === "default") delete process.env.ROUTER_KIT_T_EXEC_MODE
+    else process.env.ROUTER_KIT_T_EXEC_MODE = mode
+    try {
+      await inFreshCwd(`m0-${mode}`, ["legacy stays"], async ({ dir, file }) => {
+        const kit = await boot({ directory: dir, sessions: ["m0-a", "m0-b"].map((id) => ({ id, agent: "router" })) })
+        for (const id of ["m0-a", "m0-b"]) await kit.say(id, "准备账本")
+        await flush()
+        const invoke = (tool, input, sessionID = "m0-a") => {
+          const event = { agent: "router", tool, input, sessionID, fixtureNoMirror: true }
+          kit.toolBefore(event)
+          return event
+        }
+        for (const id of ["m0-a", "m0-b"]) {
+          const event = invoke("write", { path: ".router/todo.md", content: id }, id)
+          assert.equal(event.input.path.replace(/\\/g, "/"), `${dir.replace(/\\/g, "/")}/.router/sessions/${id}/todo.md`)
+          mkdirSync(dirname(event.input.path), { recursive: true })
+          writeFileSync(event.input.path, event.input.content)
+          const edit = invoke("edit", { path: ".router/plan.md", oldString: "x", newString: "y" }, id)
+          assert.match(edit.input.path.replace(/\\/g, "/"), new RegExp(`/sessions/${id}/plan\\.md$`))
+        }
+        assert.equal(readFileSync(file, "utf8"), "legacy stays\n")
+        assert.equal(readFileSync(join(dir, ".router/sessions/m0-a/todo.md"), "utf8"), "m0-a")
+        assert.equal(readFileSync(join(dir, ".router/sessions/m0-b/todo.md"), "utf8"), "m0-b")
+        assert.throws(() => invoke("write", { path: ".router/todo.md", content: "bad" }, ""), /会话|session/i)
+        assert.throws(() => invoke("write", { path: ".router/sessions/m0-b/todo.md", content: "bad" }), /会话|session/i)
+        for (const tool of ["patch", "apply_patch"]) {
+          assert.throws(() => invoke(tool, { patchText: "*** Begin Patch\n*** Delete File: .router/todo.md\n*** End Patch" }), /账本|会话/)
+          assert.throws(() => invoke(tool, { patchText: "*** Begin Patch\n*** Delete File: .router/sessions/m0-b/todo.md\n*** End Patch" }), /账本|会话/)
+        }
+      })
+    } finally {
+      if (old === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE
+      else process.env.ROUTER_KIT_T_EXEC_MODE = old
+    }
+  })
+}
+
+test("run-M0 派工读取各自会话账本而非旧根", async () => {
+  await inFreshCwd("m0-dispatch", [TODO_HEADER, TODO_SEP, "| 1 | 根账 | rt-deep | a.js | B1 | — |"], async ({ dir }) => {
+    const kit = await boot({ directory: dir, sessions: [{ id: "m0-dispatch-a", agent: "router" }] })
+    await kit.say("m0-dispatch-a", "准备账本")
+    await flush()
+    const table = [TODO_HEADER, TODO_SEP, "| 1 | 会话任务 | rt-deep | a.js | B1 | — |"].join("\n")
+    const write = { agent: "router", tool: "write", sessionID: "m0-dispatch-a", input: { path: ".router/todo.md", content: table }, fixtureNoMirror: true }
+    kit.toolBefore(write)
+    mkdirSync(dirname(write.input.path), { recursive: true })
+    writeFileSync(write.input.path, table)
+    const other = join(dir, ".router/sessions/m0-dispatch-b/todo.md")
+    mkdirSync(dirname(other), { recursive: true })
+    writeFileSync(other, [TODO_HEADER, TODO_SEP, "| 1 | 其他任务 | rt-verify | b.js | B1 | — |"].join("\n"))
+    const input = { agent: "rt-deep", prompt: "[exec] #1 会话任务\n预算 12 分钟\n可改文件：a.js" }
+    assert.equal(preflightOf(kit, "m0-dispatch-a", input).ok, true)
+    assert.match(preflightOf(kit, "m0-dispatch-b", input).rejection, /表里没有这一片/)
+  })
+})
+
+test("run-M0 已知子会话及关闭总门", async () => {
+  await inFreshCwd("m0-child", ["old"], async ({ dir, file }) => {
+    const kit = await boot({ directory: dir, sessions: [{ id: "m0-child", parentID: "m0-parent" }] })
+    await kit.say("m0-child", "continue")
+    await flush()
+    for (const agent of ["rt-builder", "router"]) {
+      for (const tool of ["write", "edit", "patch", "apply_patch"]) {
+        const input = tool.includes("patch") ? { patchText: "*** Begin Patch\n*** Delete File: .router/todo.md\n*** End Patch" } : { path: ".router/todo.md", content: "bad" }
+        assert.throws(() => kit.toolBefore({ agent, tool, input, sessionID: "m0-child", fixtureNoMirror: true }), /账本/)
+      }
+    }
+    const old = process.env.ROUTER_KIT_T_GATE
+    try {
+      process.env.ROUTER_KIT_T_GATE = "0"
+      const event = { agent: "router", tool: "write", input: { path: ".router/todo.md", content: "ignored" }, sessionID: "m0-parent", fixtureNoMirror: true }
+      kit.toolBefore(event)
+      assert.equal(event.input.path, ".router/todo.md")
+      assert.equal(readFileSync(file, "utf8"), "old\n")
+    } finally {
+      if (old === undefined) delete process.env.ROUTER_KIT_T_GATE
+      else process.env.ROUTER_KIT_T_GATE = old
+    }
+  })
+})
+
+test("run-M0 普通文件权限随执行模式保持不变", async () => {
+  const old = process.env.ROUTER_KIT_T_EXEC_MODE
+  try {
+    await inFreshCwd("m0-permissions", undefined, async ({ dir }) => {
+      const kit = await boot({ directory: dir })
+      for (const mode of ["inherit", "op", "tier"]) {
+        process.env.ROUTER_KIT_T_EXEC_MODE = mode
+        const event = { agent: "router", tool: "write", input: { path: "ordinary.js", content: "x" }, sessionID: "m0-perm", fixtureNoMirror: true }
+        if (mode === "inherit") assert.doesNotThrow(() => kit.toolBefore(event))
+        else assert.throws(() => kit.toolBefore(event), /router 无落盘权限/)
+      }
+    })
+  } finally {
+    if (old === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE
+    else process.env.ROUTER_KIT_T_EXEC_MODE = old
+  }
+})
 
 /** 在 scratch 下开一个干净的 cwd，并以 `.router/todo.md` 的内容为参数调用 fn。 */
 async function inFreshCwd(name, todoLines, fn) {
@@ -1491,18 +1593,18 @@ test("agent 模型②：roles['rt-deep'] = \"\" -> 该 agent 不被改，其它�
   assert.deepEqual(registry.docs.get("router").model, { providerID: "example", id: "deepseek-v4-pro" })
 })
 
-test("agent 模型③：roles['rt-visual'] 指向不存在的模型 -> 不改、不抛、记 warning", async () => {
+test("agent 模型③：roles['rt-visual'] 指向不存在的模型 -> 不改并通知当前会话", async () => {
   useRoles({ "rt-visual": "example/not-exist" })
   const registry = fakeRegistry(["rt-visual"])
-  await boot({ agent: registry, models: AVAILABLE })
+  const kit = await boot({ agent: registry, models: AVAILABLE })
+  await kit.say("missing-model-session", "请检查角色主模型")
+  await kit.flush()
 
   assert.equal(registry.docs.get("rt-visual").model, undefined, "an unresolvable model is never written")
   assert.deepEqual(registry.updates, [], "no update is issued for a role whose model does not resolve")
-  assert.equal(
-    warningsMentioning("example/not-exist").length,
-    1,
-    "the unavailable model is reported exactly once",
-  )
+  const notices = kit.syntheticCalls.filter(row => row.sessionID === "missing-model-session")
+  assert.equal(notices.length, 1, "the unavailable primary is reported exactly once")
+  assert.match(notices[0].text, /rt-visual.*example\/not-exist.*运行时清单/)
 })
 
 test("agent 模型④：storage 里没有 models.v1 -> 一切照常，不告警、不写 agent", async () => {
@@ -2819,7 +2921,7 @@ test("F3：账本 edit 未命中 / 命中多处 → 诊断回执（带最近似�
       assert.doesNotThrow(() => call("router", ".router/sessions/precheck/todo.md", "alpha"))
       assert.doesNotThrow(() => call("worker", ".router/sessions/precheck/todo.md", "absent"))
       assert.doesNotThrow(() => call("router", ".router/sessions/precheck/missing.md", "absent"))
-      assert.doesNotThrow(() => kit.toolBefore({ agent: "router", tool: "edit", input: { path: ".router/sessions/precheck/todo.md" } }))
+      assert.doesNotThrow(() => kit.toolBefore({ agent: "router", sessionID: "precheck", tool: "edit", input: { path: ".router/sessions/precheck/todo.md" } }))
       assert.doesNotThrow(() => call("rt-deep", "plugin/router-kit-t.js", "absent"))
       const workspaceFile = join(dir, "README.md")
       writeFileSync(workspaceFile, "alpha\nTarget line\nomega\n")
@@ -2831,7 +2933,7 @@ test("F3：账本 edit 未命中 / 命中多处 → 诊断回执（带最近似�
       assert.match(String(emptyHunk.input.reason), /hunk 不能为空/)
       process.env.ROUTER_KIT_T_EDIT_PRECHECK = "0"
       assert.doesNotThrow(() => call("router", ".router/sessions/precheck/todo.md", "absent"))
-      assert.doesNotThrow(() => kit.toolBefore({ agent: "router", tool: "patch", input: { patchText: "*** Begin Patch\n*** Update File: .router/sessions/precheck/todo.md\n*** End Patch" } }), "开关=0 同时关闭空 hunk 预检")
+      assert.doesNotThrow(() => kit.toolBefore({ agent: "router", sessionID: "precheck", tool: "patch", input: { patchText: "*** Begin Patch\n*** Update File: .router/sessions/precheck/todo.md\n*** End Patch" } }), "开关=0 同时关闭空 hunk 预检")
     })
   } finally {
     if (oldPrecheck === undefined) delete process.env.ROUTER_KIT_T_EDIT_PRECHECK
@@ -3040,7 +3142,7 @@ test("base①：`.router` 目录根本不存在 -> 账本路径放行、缺表�
   const kit = await boot({ directory: dir })
   assert.equal(existsSync(join(dir, ".router")), false, "fixture 里确实没有 .router")
   // 目录不存在按"可创建"处理：.router 及其子目录的写入仍属账本。
-  assert.doesNotThrow(() => kit.toolBefore({ agent: "router", tool: "write", input: { path: ".router/todo.md" } }))
+  assert.doesNotThrow(() => kit.toolBefore({ agent: "router", sessionID: "base", tool: "write", input: { path: ".router/sessions/base/todo.md" } }))
   assert.doesNotThrow(() =>
     kit.toolBefore({ agent: "router", tool: "write", input: { path: join(dir, ".router", "sub", "deep.md") } }),
   )
@@ -3140,7 +3242,7 @@ test("base⑧：没有 ctx.location、只有顶层 ctx.directory -> 账本放行
   const dir = baseDir("gate-base-directory")
   const kit = await boot({ directory: dir })
   assert.equal("location" in kit.ctx, false, "宿主没有 location 字段（2.x SDK 契约）")
-  assert.doesNotThrow(() => kit.toolBefore({ agent: "router", tool: "write", input: { path: ".router/todo.md" } }))
+  assert.doesNotThrow(() => kit.toolBefore({ agent: "router", sessionID: "base", tool: "write", input: { path: ".router/sessions/base/todo.md" } }))
   assert.throws(
     () => kit.toolBefore({ agent: "router", tool: "write", input: { path: "../x.md" } }),
     /无落盘权限/,
@@ -3151,7 +3253,7 @@ test("base⑧：没有 ctx.location、只有顶层 ctx.directory -> 账本放行
 test("base⑨：ctx.directory 为空、退到顶层 ctx.worktree -> 账本放行、`../x.md` 拒", async () => {
   const dir = baseDir("gate-base-worktree")
   const kit = await boot({ directory: "", worktree: dir })
-  assert.doesNotThrow(() => kit.toolBefore({ agent: "router", tool: "write", input: { path: ".router/todo.md" } }))
+  assert.doesNotThrow(() => kit.toolBefore({ agent: "router", sessionID: "base", tool: "write", input: { path: ".router/sessions/base/todo.md" } }))
   assert.throws(
     () => kit.toolBefore({ agent: "router", tool: "write", input: { path: "../x.md" } }),
     /无落盘权限/,
@@ -3188,7 +3290,7 @@ test("base⑫：ctx.directory 空、ctx.location.directory 有值 -> 取 locatio
   const dir = baseDir("gate-base-location")
   const kit = await boot({ directory: "", location: { directory: dir } })
   assert.doesNotThrow(
-    () => kit.toolBefore({ agent: "router", tool: "write", input: { path: ".router/todo.md" } }),
+    () => kit.toolBefore({ agent: "router", sessionID: "base", tool: "write", input: { path: ".router/sessions/base/todo.md" } }),
     "base 取自 ctx.location.directory",
   )
   assert.throws(
@@ -3201,7 +3303,7 @@ test("base⑫：ctx.directory 空、ctx.location.directory 有值 -> 取 locatio
 test("base⑬：location.directory 空、ctx.worktree 有值 -> 取 worktree", async () => {
   const dir = baseDir("gate-base-location-worktree")
   const kit = await boot({ directory: "", location: { directory: "" }, worktree: dir })
-  assert.doesNotThrow(() => kit.toolBefore({ agent: "router", tool: "write", input: { path: ".router/todo.md" } }))
+  assert.doesNotThrow(() => kit.toolBefore({ agent: "router", sessionID: "base", tool: "write", input: { path: ".router/sessions/base/todo.md" } }))
   assert.throws(
     () => kit.toolBefore({ agent: "router", tool: "write", input: { path: "../x.md" } }),
     /无落盘权限/,
@@ -3746,6 +3848,51 @@ const dispatchOf = (sessionID, agent, prompt) => ({
   input: { agent, prompt: /^\s*\[(?:exec|verify|plan)\]/i.test(String(prompt ?? "")) ? prompt : `[exec] ${prompt ?? ""}` },
 })
 const WITH_FILES = "可改文件：plugin/router-kit-t.js；清单外不要动"
+
+test("多表显式派工身份绑定及真派重读", async () => {
+  const id = "multi-table-identity"
+  const kit = await boot({ sessions: [{ id, agent: "router" }] })
+  try {
+    await inFreshCwd(id, undefined, async () => {
+      const table = (rows) => [TODO_HEADER, TODO_SEP, ...rows]
+      const old = table([todoRow(1, "旧方案", "rt-advisor", "—", "B0"), todoRow(2, "旧工作", "rt-deep", "old.js", "B1")])
+      const current = table([todoRow(3, "当前工作", "rt-deep", "new.js", "B1"), todoRow(4, "复查", "rt-verify", "—", "B2")])
+      const input = { agent: "rt-deep", prompt: "[exec] #3 当前工作\n正文引用 #2\n可改文件：new.js" }
+      const put = (a, b) => writeScopedTodo(id, [...a, "", "另一张表", ...b])
+      put(old, current)
+      assert.match(preflightOf(kit, id, input).rejection, /没先规划/)
+      assert.throws(() => kit.toolBefore({ ...dispatchOf(id, input.agent, input.prompt), fixtureExact: true }), /没先规划/)
+      const planned = table([todoRow(5, "新方案", "rt-advisor", "—", "B0"), ...current.slice(2)])
+      put(old, planned)
+      assert.equal(preflightOf(kit, id, input).ok, true)
+      const wrong = { ...input, prompt: input.prompt.replace("#3", "#99") }
+      const assertSameReject = (candidate, reason) => {
+        const checked = preflightOf(kit, id, candidate)
+        assert.equal(checked.ok, false, reason)
+        assert.throws(
+          () => kit.toolBefore({ ...dispatchOf(id, candidate.agent, candidate.prompt), fixtureExact: true }),
+          (error) => error.message === checked.rejection,
+          `${reason}: 预检与硬门逐字一致`,
+        )
+      }
+      assertSameReject(wrong, "错号必须拒绝")
+      const ambiguous = { ...input, prompt: "[exec] 当前工作\n正文引用 #3\n可改文件：new.js" }
+      assertSameReject(ambiguous, "仅正文引用编号不得绑定，必须拒绝歧义")
+      const duplicate = table([todoRow(3, "重复", "rt-deep", "old.js", "B1")])
+      put(duplicate, planned)
+      assertSameReject(input, "跨表重号必须拒绝")
+      put(old, planned)
+      assert.equal(preflightOf(kit, id, input).ok, true)
+      const single = table([todoRow(6, "单表方案", "rt-advisor", "—", "B0"), todoRow(7, "单表工作", "rt-deep", "new.js", "B1")])
+      writeScopedTodo(id, single)
+      const legacyInput = { ...input, prompt: "[exec] 兼容单表旧格式，不写片号\n可改文件：new.js" }
+      assert.equal(preflightOf(kit, id, legacyInput).ok, true, "单表仍兼容无显式片号派工")
+      assert.doesNotThrow(() => kit.toolBefore({ ...dispatchOf(id, legacyInput.agent, legacyInput.prompt), fixtureExact: true }))
+      put(old, current)
+      assert.throws(() => kit.toolBefore({ ...dispatchOf(id, input.agent, input.prompt), fixtureExact: true }), /没先规划/)
+    })
+  } finally { __resetForTest() }
+})
 
 test("self-plan 默认自动允许明确的本地文档两片", async () => {
   const old = process.env.ROUTER_KIT_T_SELF_PLAN
@@ -7047,8 +7194,10 @@ test("ledger①：共享 `.router/todo.md` 与 `.router/sessions/ses_A/todo.md` 
 test("ledger②：写项目级 `.router/todo.md` / `plan.md`（sessionID 非空）-> 原地重定向到会话账本，不 throw", async () => {
   const dir = baseDir("ledger-write-legacy")
   mkdirSync(join(dir, ".router"), { recursive: true })
-  const kit = await boot({ directory: dir })
+  const kit = await boot({ directory: dir, sessions: [{ id: "ses_A", agent: "router" }] })
   try {
+    await kit.say("ses_A", "准备账本")
+    await flush()
     const writeEvent = {
       agent: "router",
       tool: "write",
@@ -7089,14 +7238,14 @@ test("ledger②：写项目级 `.router/todo.md` / `plan.md`（sessionID 非空�
   }
 })
 
-test("ledger②b：无 sessionID 无从重定向 -> 不 throwing（旧兼容路径原样），写 `.router` 之外仍拒", async () => {
+test("ledger②b：无 sessionID 拒绝根账本，写 `.router` 之外仍拒", async () => {
   const dir = baseDir("ledger-redirect-edges")
   mkdirSync(join(dir, ".router"), { recursive: true })
   const kit = await boot({ directory: dir })
   try {
-    // 没有 sessionID：不知道改写去哪，保持改动前的兼容行为（spec §3「其余门链语义不变」）。
+    // 没有 sessionID：无法确定账本归属，拒绝而不是写旧根账本。
     const noSession = { agent: "router", tool: "write", input: { path: ".router/todo.md" } }
-    assert.doesNotThrow(() => kit.toolBefore(noSession))
+    assert.throws(() => kit.toolBefore(noSession), /缺少会话身份/)
     assert.equal(noSession.input.path, ".router/todo.md", "取不到会话 ID 时不改写路径")
 
     // 真越界：`.router` 之外一律原样拒，不受重定向影响。
@@ -7186,7 +7335,7 @@ test("ledger④：子会话写根账本 -> 拒（文案含「账本属于 router
   }
 })
 
-test("ledger③：本会话 sessions 路径放行、别的会话目录被拒；没有 sessionID 时仍走旧路径", async () => {
+test("ledger③：本会话 sessions 路径放行、别的会话及未知身份被拒", async () => {
   const dir = baseDir("ledger-write-scoped")
   mkdirSync(join(dir, ".router"), { recursive: true })
   const kit = await boot({ directory: dir })
@@ -7200,8 +7349,7 @@ test("ledger③：本会话 sessions 路径放行、别的会话目录被拒；�
       /别的会话/,
       "写别人的账本目录必须拒",
     )
-    // 兼容路径：事件没有 sessionID 时，项目级账本仍可写（旧行为）。
-    assert.doesNotThrow(() => kit.toolBefore({ agent: "router", tool: "write", input: { path: ".router/todo.md" } }))
+    assert.throws(() => kit.toolBefore({ agent: "router", tool: "write", input: { path: ".router/sessions/ses_A/todo.md" } }), /缺少会话身份/)
   } finally {
     __resetForTest()
   }
@@ -7537,7 +7685,8 @@ test("canceltool⑤：4 槽占满时 router_cancel 照常可用；只还掉确�
   process.env.ROUTER_KIT_T_PLAN_GATE = "0"
   try {
     const kit = await boot({ sessions: [cancelChild("ses-live", "sess-full", "rt-deep")] })
-    await inFreshCwd("cancel-full-slots", TODO_OK, async () => {
+    const fullSlots = planned([TODO_HEADER, TODO_SEP, ...[1, 2, 3, 4, 5].map((n) => todoRow(n, `第${n}片任务`, "rt-deep", `plugin/slot-${n}.js`, `B${n}`))])
+    await inFreshCwd("cancel-full-slots", fullSlots, async () => {
       const prompts = [1, 2, 3, 4].map((n) => `[exec] 第${n}片\n可改文件：plugin/router-kit-t.js\n预算 4 分钟`)
       for (const prompt of prompts) kit.toolBefore(dispatchOf("sess-full", "rt-deep", prompt))
       assert.throws(
@@ -7577,7 +7726,8 @@ test("canceltool⑥：router_inflight 只列本会话，pending 行 childSession
   process.env.ROUTER_KIT_T_PLAN_GATE = "0"
   try {
     const kit = await boot()
-    await inFreshCwd("inflight-list", TODO_OK, async () => {
+    const inflightTable = planned([TODO_HEADER, TODO_SEP, todoRow(1, "改门路径判定", "rt-deep", "plugin/router-kit-t.js", "B1"), todoRow(2, "补测试", "rt-deep", "test/*.mjs", "B1")])
+    await inFreshCwd("inflight-list", inflightTable, async () => {
       kit.toolBefore(dispatchOf("sess-A", "rt-deep", "第1片\n可改文件：plugin/router-kit-t.js\n预算 4 分钟"))
       kit.toolBefore(dispatchOf("sess-B", "rt-deep", "第2片\n可改文件：plugin/router-kit-t.js\n预算 4 分钟"))
       const listed = JSON.parse(kit.tool("router_inflight").execute({}, { sessionID: "sess-A" }).content)
@@ -7601,7 +7751,8 @@ test("canceltool⑥：router_inflight 只列本会话，pending 行 childSession
 test("canceltool⑦：after 缺子会话 ID -> 按 agent + 时间窗补唯一新子会话；歧义则留 pending", async () => {
   process.env.ROUTER_KIT_T_PLAN_GATE = "0"
   try {
-    await inFreshCwd("cancel-recover-one", TODO_OK, async () => {
+    const recoveryTable = planned([TODO_HEADER, TODO_SEP, todoRow(1, "改门路径判定", "rt-deep", "plugin/router-kit-t.js", "B1"), todoRow(2, "补测试", "rt-deep", "test/*.mjs", "B1")])
+    await inFreshCwd("cancel-recover-one", recoveryTable, async () => {
       const kit = await boot({ sessions: [cancelChild("ses-rec-child", "sess-rec", "rt-deep")] })
       kit.ctx.session.list = async ({ parentID }) => ({
         data: [{ id: "ses-rec-child", parentID, agent: "rt-deep", time: { created: Date.now() } }],
@@ -7625,7 +7776,7 @@ test("canceltool⑦：after 缺子会话 ID -> 按 agent + 时间窗补唯一新
       __resetForTest()
     })
 
-    await inFreshCwd("cancel-recover-ambiguous", TODO_OK, async () => {
+    await inFreshCwd("cancel-recover-ambiguous", recoveryTable, async () => {
       const kit = await boot()
       kit.ctx.session.list = async ({ parentID }) => ({
         data: [
@@ -8744,7 +8895,7 @@ test("/modelmap：models.v1 为空 -> 悬一列「角色表为空」", async () 
     const text = line.text
     const rows = text.split("\n").filter((rowText) => /^\| (router|rt-)/.test(rowText))
     assert.equal(rows.length, 5, `固定 5 行，实际：${JSON.stringify(rows)}`)
-    assert.ok(text.includes("| 角色 | 配置链 | 插件绑定状态 | 推理档位 |"))
+    assert.ok(text.includes("| 角色 | 主模型 | 插件绑定状态 | 推理档位 |"))
     assert.ok(rows.every((row) => row.split("|").length === 6), "每行四列")
     for (const role of ["router", "rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]) {
       assert.ok(text.includes(`| ${role}（`), `缺 ${role} 行`)
@@ -8760,7 +8911,7 @@ test("/modelmap：models.v1 为空 -> 悬一列「角色表为空」", async () 
   }
 })
 
-test("/modelmap：有值 -> 单值原样、空/inherit 写「跟随主对话」、数组写 a → b", async () => {
+test("/modelmap：只显示主模型，空/inherit 写「跟随主对话」，旧数组只显示首项", async () => {
   freshDiagnostics()
   useRoles({
     router: "example/a",
@@ -8775,7 +8926,8 @@ test("/modelmap：有值 -> 单值原样、空/inherit 写「跟随主对话」�
     assert.equal(cell("router"), "example/a", "单值原样写")
     assert.equal(cell("rt-advisor"), "跟随主对话", '空串写「跟随主对话」')
     assert.equal(cell("rt-scout"), "跟随主对话", 'inherit 写「跟随主对话」')
-    assert.equal(cell("rt-builder"), "example/b → example/c", "数组写 a → b")
+    assert.equal(cell("rt-builder"), "example/b", "旧数组只显示首项")
+    assert.doesNotMatch(text, /example\/c/)
     assert.equal(cell("rt-verifier"), "跟随主对话", "表里没写的角色跟随主对话")
     assert.equal(text.includes("角色表为空"), false, "有角色表时不出现「角色表为空」")
   } finally {
@@ -9475,7 +9627,7 @@ test("write-keys-filePath-outside-rejected：filePath 越界拒、多键不同�
       "filePath 指向 .router 之外 -> 越界门认这个键并拒派（旧实现只认 path，整个调用从门里消失）",
     )
     assert.throws(
-      write({ path: ".router/ok.md", filePath: ".router/todo.md", content: "x" }),
+      write({ path: ".router/ok.md", filePath: ".router/other.md", content: "x" }),
       /路径字段不一致/,
       "两个键解析出不同目标 -> 判不清写哪个文件，拒",
     )
@@ -10941,14 +11093,24 @@ test("pending：未声明直接拒绝，日志列出清单和角色类别且不�
   })
 })
 
-test("pending：重试最多三次并停止", async () => {
+test("pending：最多重试三次，耗尽后发一次会话通知", async () => {
   await pendingFixture(async () => {
     const before = existsSync(process.env.ROUTER_KIT_T_LOG_FILE) ? readFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "utf8").length : 0
-    await boot({ agent: fakeRegistry(["router"]), roles: { router: "example/waiting" }, models: [] })
+    const kit = await boot({ agent: fakeRegistry(["router"]), roles: { router: "example/waiting" }, models: [] })
+    const id = "pending-unavailable"
+    await kit.say(id, "开始检查角色模型")
+    assert.equal(kit.syntheticCalls.length, 0, "未耗尽不提前提醒")
     const tail = () => readFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "utf8").slice(before)
     await waitFor(() => tail().includes("retries exhausted"), { label: "retry exhaustion" })
     await new Promise(resolve => setTimeout(resolve, 120))
     assert.deepEqual([...tail().matchAll(/pending retry attempt=(\d+)/g)].map(m => Number(m[1])), [1, 2, 3])
+    await kit.say(id, "同会话不重复提醒")
+    const { handlers } = rpcOf(kit)
+    const notices = kit.syntheticCalls.filter(row => row.sessionID === id)
+    assert.equal(notices.length, 1)
+    assert.match(notices[0].text, /router.*example\/waiting.*重试结束.*运行时清单.*跟随会话/)
+    assert.deepEqual((await handlers.getSessionStatus({ sessionID: id })).notices.map(row => row.text), [notices[0].text])
+    assert.equal((await handlers.getModelMap({})).roleStates.router.state, 'refused')
   })
 })
 
@@ -10962,23 +11124,24 @@ test("pending：关闭开关后不调度重试", async () => {
   }, "0")
 })
 
-test("pending：dead 模型保持最近请求失败，不被重试重新绑定", async () => {
+test("请求 404 只发通知，运行时清单重新确认后不阻止绑定", async () => {
   await pendingFixture(async () => {
     const models = [catalogModel("main")]
     const registry = fakeRegistry(["router"])
     const kit = await boot({ agent: registry, roles: { router: "example/main" }, models })
     kit.retry({ sessionID: "pending-dead", agent: "router", model: { providerID: "example", id: "main" }, error: { status: 404, message: "model not found" }, attempt: 1, decision: { retry: true } })
-    await waitFor(() => registry.docs.get("router").model === undefined, { label: "dead demotion" })
+    await waitFor(() => kit.syntheticCalls.length === 1, { label: "unavailable notice" })
+    assert.equal(registry.docs.get("router").model.id, "main")
+    assert.match(kit.syntheticCalls[0].text, /router.*example\/main.*HTTP 404/)
     models.length = 0
     const { bindAgentModels } = await import("../plugin/router-kit-t.js")
-    await bindAgentModels(kit.ctx, "dead regression")
+    await bindAgentModels(kit.ctx, "pending after request error")
     const { handlers } = rpcOf(kit)
-    assert.deepEqual((await handlers.getModelMap({})).roleStates.router, { state: "refused", reason: "最近请求失败" })
+    assert.equal((await handlers.getModelMap({})).roleStates.router.state, "pending")
     models.push(catalogModel("main"))
-    await new Promise(resolve => setTimeout(resolve, 100))
-    await bindAgentModels(kit.ctx, "dead remains")
-    assert.deepEqual((await handlers.getModelMap({})).roleStates.router, { state: "refused", reason: "最近请求失败" })
-    assert.equal(registry.docs.get("router").model, undefined)
+    await bindAgentModels(kit.ctx, "runtime recovered")
+    assert.equal((await handlers.getModelMap({})).roleStates.router.state, "bound")
+    assert.equal(registry.docs.get("router").model.id, "main")
   })
 })
 
@@ -10994,12 +11157,12 @@ test('UX：冷启动后首次读取角色表即确认延迟执行的绑定，不
       return { data: [...registry.docs.values()] }
     },
   }
-  const roles = { 'rt-builder': ['example/missing', 'example/backup'], router: 'inherit' }
-  const kit = await boot({ agent, roles, models: [catalogModel('backup', 'example')] })
+  const roles = { 'rt-builder': 'example/main', router: 'inherit' }
+  const kit = await boot({ agent, roles, models: [catalogModel('main', 'example')] })
   const { handlers } = rpcOf(kit)
   const map = await handlers.getModelMap({})
-  assert.equal(map.bindings['rt-builder'], '插件绑定：example/backup')
-  assert.deepEqual(registry.docs.get('rt-builder').model, { providerID: 'example', id: 'backup' })
+  assert.equal(map.bindings['rt-builder'], '插件绑定：example/main')
+  assert.deepEqual(registry.docs.get('rt-builder').model, { providerID: 'example', id: 'main' })
   assert.equal(map.bindings.router, '跟随会话或 Agent 设置')
   assert.deepEqual((await handlers.getModelMap({})).bindings, map.bindings)
   assert.deepEqual(registry.updates, ['rt-builder'])
@@ -11126,24 +11289,24 @@ test('回归：启动空注册表后角色出现，刷新重新注册让全部�
   assert.equal(registrations, 2, 'confirmed unchanged binding is reused')
 })
 
-test("UX：共用兜底独立保存；局部修改、并发保存和失败回读保持一致", async () => {
+test("UX：局部修改主模型和档位并发保存，失败回读保持一致", async () => {
   const store = storageMock({ roles: { 'rt-builder': ['a/one', 'b/two', 'inherit', 'c/three'] } })
   const kit = await boot({ storage: store })
   const { handlers: api, definition } = rpcOf(kit)
   await Promise.all([
-    api.updateModelMap({ roles: {}, commonFallback: 'p/backup' }),
+    api.updateModelMap({ workerVariants: { 'rt-scout': 'low' } }),
     api.updateModelMap({ roles: { router: { primary: 'p/main' } } }),
   ])
   const saved = await api.getModelMap({})
   assertRpcOutput(definition, 'getModelMap', saved)
-  assert.equal(saved.commonFallback, 'p/backup')
-  assert.deepEqual(saved.chains.router, ['p/main', 'p/backup'])
-  assert.deepEqual(saved.chains['rt-builder'], ['a/one', 'b/two', 'inherit', 'c/three'])
+  assert.deepEqual(saved.workerVariants, { 'rt-scout': 'low' })
+  assert.deepEqual(saved.roles.router, { primary: 'p/main' })
+  assert.deepEqual(saved.roles['rt-builder'], { primary: 'a/one' })
   await api.updateModelMap({ roles: { 'rt-builder': { primary: 'a/new' } } })
   const rebooted = rpcOf(await boot({storage:store})).handlers
   const after = await rebooted.getModelMap({})
-  assert.deepEqual(after.chains['rt-builder'], ['a/new','b/two','inherit','c/three'])
-  assert.equal(after.commonFallback, 'p/backup')
+  assert.deepEqual(after.roles['rt-builder'], { primary: 'a/new' })
+  assert.deepEqual(after.workerVariants, { 'rt-scout': 'low' })
   store.set = async () => { throw Error('disk full') }
   await assert.rejects(rebooted.updateModelMap({roles:{router:{primary:'p/other'}}}), /disk full/)
   assert.deepEqual((await rebooted.getModelMap({})).roles, after.roles)
@@ -11169,15 +11332,21 @@ test('模型别名可绑定，档位更新不使在途绑定失效', async () =>
   assert.deepEqual(agent.docs.get('rt-builder').model, { providerID: 'p', id: 'alias' })
 })
 
-test('共用兜底变更和清除不改变显式关闭及自定义链', async () => {
+test('models.v1 旧数组迁移只写一次，保留显式继承、档位和未知字段', async () => {
   __resetForTest()
-  const store = storageMock({ roles: { router: 'p/main', 'rt-builder': ['p/main', 'inherit'], 'rt-scout': ['p/main', 'p/custom'] } })
-  const api = rpcOf(await boot({ storage: store })).handlers
-  for (const [commonFallback, expected] of [['p/first', ['p/main', 'p/first']], ['p/second', ['p/main', 'p/second']], ['', ['p/main']]]) {
-    const result = await api.updateModelMap({ commonFallback })
-    assert.deepEqual(result.chains.router, expected)
-    assert.deepEqual(result.chains['rt-builder'], ['p/main', 'inherit'])
-    assert.deepEqual(result.chains['rt-scout'], ['p/main', 'p/custom'])
+  const store = storageMock()
+  const retired = 'common' + 'Fallback'
+  const initial = { schemaVersion: 1, roles: { router: ['p/main', 'p/backup'], 'rt-builder': ['inherit', 'p/custom'], 'rt-scout': ['', 'p/custom'], 'rt-advisor': [], custom: 'p/vendor' }, workerVariants: { 'rt-builder': 'high' }, customMetadata: { keep: true }, importedAt: 12 }
+  store.map.set('models.v1', { ...initial, [retired]: 'p/shared' })
+  const { set } = store
+  let writes = 0
+  store.set = (key, value) => { writes++; return set(key, value) }
+  const expected = { ...initial, roles: { router: 'p/main', 'rt-builder': 'inherit', 'rt-scout': '', 'rt-advisor': '', custom: 'p/vendor' } }
+  for (let i = 0; i < 2; i++) {
+    const api = rpcOf(await boot({ storage: store })).handlers
+    assert.deepEqual((await api.getModelMap({})).roles, Object.fromEntries(Object.entries(expected.roles).map(([role, primary]) => [role, { primary }])))
+    assert.deepEqual(store.map.get('models.v1'), expected)
+    assert.equal(writes, 1, 'second load must not write the already migrated config')
   }
 })
 
@@ -11269,9 +11438,12 @@ test('跨实例保存模型后新派发使用当前注册表，续用保持原�
   assert.equal(registrationCount.value, 2)
   assert.deepEqual(calls[2], { input: second, callCtx })
   assert.equal(Object.hasOwn(calls[2].input, 'model'), false)
-  await rpcOf(a).handlers.updateModelMap({ roles: { 'rt-builder': { primary: 'p/missing', fallback: 'p/old' } } })
-  await tool.execute({ agent: 'rt-builder', prompt: 'fallback' }, callCtx)
-  assert.deepEqual(sessions.get('child-4'), { providerID: 'p', id: 'old' }, 'unavailable primary falls back in order')
+  await rpcOf(a).handlers.updateModelMap({ roles: { 'rt-builder': { primary: 'p/missing' } } })
+  await tool.execute({ agent: 'rt-builder', prompt: 'missing primary' }, callCtx)
+  assert.deepEqual(sessions.get('child-4'), {}, 'unavailable primary never selects the previous model')
+  const notice = b.syntheticCalls.filter(row => row.sessionID === 'parent' && row.text.startsWith('主模型不可用'))
+  assert.equal(notice.length, 1)
+  assert.match(notice[0].text, /rt-builder.*p\/missing.*运行时清单/)
   assert.equal(transforms.length, 1, 'only one active transform after target changes')
 })
 
@@ -11406,18 +11578,19 @@ test('worker 固定档位：实际模型声明、父档覆盖、角色隔离与�
   assert.equal(aux.model.variant, 'high')
 })
 
-test('UX：共用兜底可先于主模型保存，明确关闭和多段链在再次编辑后保留',async()=>{
+test('RPC：主模型可清空，拒绝旧字段且不写入',async()=>{
   const kit=await boot({roles:null})
   const {handlers,definition}=rpcOf(kit)
-  const empty=await handlers.updateModelMap({roles:{},commonFallback:'test/common'})
-  assert.equal(empty.commonFallback,'test/common')
-  assert.deepEqual(empty.chains.router,[])
-  const next=await handlers.updateModelMap({roles:{router:{primary:'test/main'},'rt-builder':{primary:'test/b',tail:['inherit']}}})
+  const next=await handlers.updateModelMap({roles:{router:{primary:'test/main'},'rt-builder':{primary:'inherit'}}})
   assertRpcOutput(definition,'updateModelMap',next)
-  assert.deepEqual(next.chains.router,['test/main','test/common'])
-  assert.deepEqual(next.chains['rt-builder'],['test/b','inherit'])
-  const alt=await handlers.updateModelMap({roles:{router:{tail:['test/f1','test/f2','inherit']}}})
-  assert.deepEqual(alt.chains.router,['test/main','test/f1','test/f2','inherit'])
+  assert.deepEqual(next.roles,{router:{primary:'test/main'},'rt-builder':{primary:'inherit'}})
+  for (const old of [{ ['common' + 'Fallback']: 'test/shared' }, { roles: { router: { primary: 'test/new', fallback: 'test/f1', tail: ['test/f2'] } } }]) {
+    assert.ok(validateAgainstSchema(definition.methods.updateModelMap.input, old).length > 0)
+    await assert.rejects(handlers.updateModelMap(old), /只接受/)
+  }
+  assert.deepEqual((await handlers.getModelMap({})).roles, next.roles)
+  const cleared = await handlers.updateModelMap({roles:{router:{primary:''}}})
+  assert.deepEqual(cleared.roles,{router:{primary:''},'rt-builder':{primary:'inherit'}})
 })
 
 test('UX：设置页修改默认 Agent 时回传真实备份且可解析单行配置',async()=>{
@@ -11567,9 +11740,8 @@ test("RPC 输出：其余方法逐个对齐 declared schema，缺键/多键/类�
     assert.equal(typeof map.path, "string")
     assert.equal(typeof map.roles, "object")
     for (const [role, entry] of Object.entries(map.roles)) {
-      assert.deepEqual(Object.keys(entry).sort(), ["fallback", "primary"], `${role} 的 primary/fallback 必须同时存在`)
+      assert.deepEqual(Object.keys(entry), ["primary"], `${role} 只允许 primary`)
       assert.equal(typeof entry.primary, "string")
-      assert.equal(typeof entry.fallback, "string")
     }
 
     const listed = await handlers.listModels({})

@@ -118,14 +118,12 @@ const object = (properties, required = Object.keys(properties)) => ({
   additionalProperties: false,
 })
 const roleDetails = {
-  chains: dictionary(array(string)),
   bindings: dictionary(string),
   bindingRefs: dictionary(object({ providerID: string, id: string }, ["providerID", "id"])),
   workerVariants: dictionary(string),
-  modes: dictionary(string),
-  commonFallback: string,
   roleStates: dictionary(object({ state: string, reason: string })),
 }
+const roleMap = object({ ...roleDetails, path: string, roles: dictionary(object({ primary: string })) })
 const session = { sessionID: string }
 const issue = object(
   {
@@ -188,61 +186,18 @@ export const RouterKitRpc = Rpc.define({
     },
     getModelMap: {
       input: { type: "object", properties: {}, additionalProperties: false },
-      output: {
-        type: "object",
-        properties: {
-          ...roleDetails,
-          path: { type: "string" },
-          roles: {
-            type: "object",
-            additionalProperties: {
-              type: "object",
-              properties: { primary: { type: "string" }, fallback: { type: "string" } },
-              required: ["primary", "fallback"],
-              additionalProperties: false,
-            },
-          },
-        },
-        required: ["path", "roles"],
-        additionalProperties: false,
-      },
+      output: roleMap,
     },
     updateModelMap: {
       input: {
         type: "object",
         properties: {
-          commonFallback: string,
           workerVariants: dictionary(string),
-          roles: {
-            type: "object",
-            additionalProperties: {
-              type: "object",
-              properties: { primary: string, fallback: string, tail: array(string) },
-              minProperties: 1,
-              additionalProperties: false,
-            },
-          },
+          roles: dictionary(object({ primary: string })),
         },
         additionalProperties: false,
       },
-      output: {
-        type: "object",
-        properties: {
-          ...roleDetails,
-          path: { type: "string" },
-          roles: {
-            type: "object",
-            additionalProperties: {
-              type: "object",
-              properties: { primary: { type: "string" }, fallback: { type: "string" } },
-              required: ["primary", "fallback"],
-              additionalProperties: false,
-            },
-          },
-        },
-        required: ["path", "roles", ...Object.keys(roleDetails)],
-        additionalProperties: false,
-      },
+      output: roleMap,
     },
     getSessionStatus: {
       input: object(session),

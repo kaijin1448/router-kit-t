@@ -90,17 +90,11 @@ const VERSION = "3.6.0"
  *   ROUTER_KIT_T_VARIANTS_FILE=<p> variant override, default <data_dir>\variants.json, where
  *                                  data_dir is ui.json's absolute `data_dir` when set, else this
  *                                  plugin package's data folder
- *   ROUTER_KIT_T_AGENT_MODELS=0   skip agent model binding entirely -- the role map is not read
+ *   ROUTER_KIT_T_AGENT_MODELS=0   skip agent model binding entirely
  *   ROUTER_KIT_T_AGENT_PROBE=1    enable diagnostic probes; only 1/true/on, default off.
- *                                  Results never influence binding or wounds.
+ *                                  Results never influence binding.
  *   ROUTER_KIT_T_AGENT_PROBE_MS=<ms>
- *                                  single probe timeout, default 2500; a probe that times out
- *                                  counts as unknown -- the rung still binds, nothing is refused or
- *                                  demoted, the timeout is only logged
- *   ROUTER_KIT_T_AGENT_HEAL_MS=<ms>
- *                                  prompt-time self-heal interval, default 600000 (10 min); 0 /
- *                                  false / off disables the heals entirely (an unbound
- *                                  role then only recovers on restart)
+ *                                  single diagnostic probe timeout, default 2500
  *   ROUTER_KIT_AUTH_FILE=<p>       OpenCode auth store the judge key falls back to,
  *                                  default %USERPROFILE%\.local\share\opencode\auth.json
  *   ROUTER_KIT_T_ALLOW_CONFIG_KEY=0  disable the final fallback: do NOT read the judge key from
@@ -129,29 +123,15 @@ const VERSION = "3.6.0"
  * AGENT MODELS -- ctx.storage 的 models.v1
  *
  *   { "roles": { "router": "example/deepseek-v4-pro",
- *                "rt-advisor": ["example/deepseek-v4-pro", "example/deepseek-v4-flash"],
+ *                "rt-advisor": "example/deepseek-v4-pro",
  *                "rt-scout": "",
  *                "rt-builder": "",
  *                "rt-verifier": "" } }
  *
- * A value is one ref or an ARRAY of rungs tried left to right. `<provider>/<model>` binds that
- * agent; "" or "inherit" stops the walk (the agent then runs on the session model -- the runtime's
- * own rule for an agent with no model). Every chain closes with an implicit `inherit`, so a single
- * string behaves exactly as before. The agent markdown files stay free of `model:` -- models.v1 is
- * the only place a role's model is written, and 设置 → Router 是唯一编辑入口. Only `router` and `rt-*`
- * are ever touched: an entry for `build` or any other agent the user owns is ignored, never
- * applied. Binding is attempted once during setup and once more on the first prompt: on 2.x the
- * agent registry is frequently not readable yet while setup runs (measured on 1.5.x). Every
- * failure -- empty role map, throwing transform, empty catalog -- is logged and swallowed, and
- * routing is unaffected.
- *
- * Rungs must parse, be listed and have no active dead mark. Diagnostic probes are detached
- * and never influence selection. Exhausted chains inherit and are healed on future prompts.
- *
- * RUNTIME DEMOTION -- bound refs failing with 401/403/404 or model-not-found 400/5xx
- * are marked dead and rebound. Ambiguous 400/5xx demote after two hits by default;
- * 429 and transport failures do not count. ROUTER_KIT_T_DEMOTE_AFTER=0 disables counting.
- * ROUTER_KIT_T_AGENT_DEAD_TTL_MS controls the dead mark lifetime (default 600000).
+ * Each role has one primary ref (`<provider>/<model>`) or an explicit "" / "inherit" setting.
+ * Only `router` and `rt-*` may be bound. Requested refs must be in the runtime inventory;
+ * a declared ref can wait for the catalog to load. Unavailable refs are reported to the affected
+ * session; a runtime failure does not change the binding or the host's non-network retry decision.
  *
  * WRITE SURFACE (the router permission gate). The router agent may write exactly two things: files
  * under `<session directory>/.router` (its ledger and trail) and the state file named by
@@ -204,7 +184,7 @@ import {
 import { homedir, tmpdir } from "node:os"
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { initConfigFromStorage, initRoleMapFromStorage } from "./config-storage.js"
+import { initConfigFromStorage, initRoleMapFromStorage, migrateRoleConfig, rolePrimary } from "./config-storage.js"
 import { Plugin } from "@opencode/plugin"
 import { RouterKitRpc } from "./rpc.js"
 import { getDiagnostics, recordDiagnostic } from "./diagnostics.js"
@@ -1531,86 +1511,58 @@ function loadAgentRoles() {
   return runtimeRoleMap && typeof runtimeRoleMap === "object" ? runtimeRoleMap : Object.create(null)
 }
 
-/** 把 roles 原始值（string | string[]）转成 {primary, fallback} */
-function __normalizeRoles(roles) {
-  const out = {}
-  for (const [name, value] of Object.entries(roles ?? {})) {
-    let primary = ""
-    let fallback = ""
-    if (Array.isArray(value)) {
-      primary = typeof value[0] === "string" ? value[0] : ""
-      fallback = typeof value[1] === "string" ? value[1] : ""
-    } else if (typeof value === "string") {
-      primary = value
-    }
-    out[name] = { primary, fallback }
-  }
-  return out
-}
-
 let roleConfig = { roles: {} }
 let roleConfigRevision = 0
 let workerVariantReadSequence = 0
 function installRoleConfig(config) {
   roleConfigRevision++
   roleConfig = config ?? { roles: {} }
-  const common = roleConfig.commonFallback
-  runtimeRoleMap = config?.roles ? { ...config.roles } : null
-  for (const [name,value] of Object.entries(runtimeRoleMap ?? {})) {
-    const chain = Array.isArray(value) ? value : [value]
-    // 旧配置含第二段（包括显式 inherit）即为自定义。共用值只补单主模型。
-    if (isKitAgentID(name) && common && chain.length === 1 && parseModelRef(chain[0]) && chain[0] !== common)
-      runtimeRoleMap[name] = [chain[0], common]
-  }
+  runtimeRoleMap = config?.roles ?? null
 }
 
-function roleBinding(name) {
+function roleSelection(ctx, name) {
+  const selection = agentSelectionByContext.get(ctx)
+  return selection?.roles === runtimeRoleMap ? selection?.steps.get(name) : undefined
+}
+
+function roleBinding(ctx, name) {
   if (process.env.ROUTER_KIT_T_AGENT_MODELS?.trim() === '0') return '环境变量已关闭角色绑定'
   const bound = agentBoundRefs.get(name)
-  const reasons = woundedRoles.get(name)?.join('；')
-  if (bound) return `插件绑定：${bound}${isDeadRef(bound) ? '（最近请求失败）' : ''}`
-  if (reasons) return `未绑定：${reasons.replaceAll('not listed by the runtime; not declared','配置未声明').replaceAll('marked dead by a recent failure','最近请求失败').replaceAll('not <provider>/<model>','格式错误')}`
-  return agentRungs(loadAgentRoles()[name])[0] === 'inherit' ? '跟随会话或 Agent 设置' : '未绑定（跟随会话模型）'
+  const selection = roleSelection(ctx, name)
+  if (selection?.state === 'refused' || selection?.state === 'pending') {
+    return `${bound ? `插件绑定：${bound}；主模型` : '主模型'}${selection.state === 'pending' ? '待确认' : '不可用'}：${selection.reason}`
+  }
+  if (bound) return `插件绑定：${bound}`
+  return INHERIT_VALUES.has(rolePrimary(loadAgentRoles()[name]).toLowerCase()) ? '跟随会话或 Agent 设置' : '未绑定（跟随会话模型）'
 }
 
-function __readModelMap() {
-  const chains = {}, bindings = {}, bindingRefs = {}, modes = {}, roleStates = {}
+function __readModelMap(ctx) {
+  const bindings = {}, bindingRefs = {}, roleStates = {}
   for (const [name] of INSPECT_ROLE_ROWS) {
-    const chain = loadAgentRoles()[name] ?? []
-    chains[name] = (Array.isArray(chain) ? chain : [chain]).filter(v=>typeof v === 'string')
-    bindings[name] = roleBinding(name)
+    bindings[name] = roleBinding(ctx, name)
     const ref = agentBoundRefs.get(name)
     if (ref) bindingRefs[name] = parseModelRef(ref)
-    const pending = pendingRoles.get(name)
-    roleStates[name] = (pending ? { state: pending.state, reason: pending.reason } : null) ?? (ref
-      ? { state: 'bound', reason: isDeadRef(ref) ? '最近请求失败' : roleOutcomes.get(name)?.reason ?? '' }
-      : roleOutcomes.get(name) ?? { state: 'inherit', reason: '跟随会话或 Agent 设置' })
-    const raw = roleConfig.roles?.[name]
-    modes[name] = Array.isArray(raw) && raw.length > 1 ? (agentRungs(raw)[1] === 'inherit' ? 'off' : 'custom') : 'common'
+    const selection = roleSelection(ctx, name)
+    roleStates[name] = selection ? { state: selection.state, reason: selection.reason } : ref
+      ? { state: 'bound', reason: '' }
+      : INHERIT_VALUES.has(rolePrimary(loadAgentRoles()[name]).toLowerCase())
+        ? { state: 'inherit', reason: '跟随会话或 Agent 设置' }
+        : { state: 'unbound', reason: '尚未绑定' }
   }
+  const roles = Object.fromEntries(Object.entries(roleConfig.roles ?? {}).map(([name, primary]) => [name, { primary }]))
   const workerVariants = Object.fromEntries(Object.entries(roleConfig.workerVariants ?? {}).filter(([name, value]) => FIXED_VARIANT_WORKERS.has(name) && typeof value === 'string' && value.trim()).map(([name, value]) => [name, value.trim()]))
-  return { path: agentModelsPath(), roles: __normalizeRoles(roleConfig.roles), commonFallback: roleConfig.commonFallback ?? '', chains, bindings, bindingRefs, modes, workerVariants, roleStates }
+  return { path: agentModelsPath(), roles, bindings, bindingRefs, workerVariants, roleStates }
 }
 
-async function __writeModelMap(ctx, next, commonFallback, variants) {
-  const stored = await ctx.storage.get('models.v1')
-  if (commonFallback && !parseModelRef(commonFallback)) throw Error('共用兜底需要 provider/model 格式')
+async function __writeModelMap(ctx, next, variants) {
+  const stored = migrateRoleConfig(await ctx.storage.get('models.v1'))
   const current = { ...stored?.roles }
   for (const [name, entry] of Object.entries(next ?? {})) {
     if (!isKitAgentID(name)) throw Error('未知角色：' + name)
-    const prev = current[name]
-    const chain = Array.isArray(prev) ? [...prev] : prev ? [prev] : []
-    const primary = (entry.primary ?? chain[0] ?? '').trim()
-    if (entry.primary && primary !== 'inherit' && !parseModelRef(primary)) throw Error('主模型需要 provider/model 格式')
-    const tail = entry.tail ? [...entry.tail] : chain.slice(1)
-    if (entry.tail && tail.some(item => item !== 'inherit' && !parseModelRef(item))) throw Error('回退链包含无效模型')
-    if (!entry.tail && entry.fallback !== undefined) {
-      const fallback = entry.fallback.trim()
-      if (fallback && fallback !== 'inherit' && !parseModelRef(fallback)) throw Error('回退链包含无效模型')
-      if (fallback) tail[0] = fallback
-      else tail.length = 0
-    }
-    current[name] = primary || tail.length ? [primary, ...tail] : []
+    if (!entry || Object.keys(entry).length !== 1 || typeof entry.primary !== 'string') throw Error('角色配置只接受主模型')
+    const primary = entry.primary.trim()
+    if (!INHERIT_VALUES.has(primary.toLowerCase()) && !parseModelRef(primary)) throw Error('主模型需要 provider/model 格式')
+    current[name] = primary
   }
   const workerVariants = { ...stored?.workerVariants }
   for (const [name, value] of Object.entries(variants ?? {})) {
@@ -1619,9 +1571,9 @@ async function __writeModelMap(ctx, next, commonFallback, variants) {
     if (value.trim()) workerVariants[name] = value.trim()
     else delete workerVariants[name]
   }
-  const config = { ...stored, schemaVersion: 1, roles: current, commonFallback: commonFallback?.trim() ?? stored?.commonFallback ?? '', workerVariants, importedAt: Date.now() }
+  const config = { ...stored, schemaVersion: 1, roles: current, workerVariants, importedAt: Date.now() }
   await ctx.storage.set('models.v1', config)
-  if (Object.keys(next ?? {}).length || commonFallback !== undefined) installRoleConfig(config)
+  if (Object.keys(next ?? {}).length) installRoleConfig(config)
   else { roleConfigRevision++; roleConfig = config }
 }
 
@@ -1639,44 +1591,27 @@ async function refreshWorkerVariants(ctx) {
 }
 
 /* ---------------------------------------------------------------------------------------------
- * Fallback chain and availability probe
- *
- * A role's value is one rung or an array of them. Nine out of ten rungs are decided with no network
- * at all (parse and inventory); the probe only answers the one question the inventory cannot:
- * does the gateway still route this model id. It is deliberately NOT a health monitor -- a probe
- * that cannot even be formed (no baseURL, no key, no fetch) returns `unknown` and the rung binds,
- * because an unprobeable provider is not a broken one.
- *
- * Verdicts: "ok" (2xx), "unavailable" (401/403/404; 400/5xx whose body names the model as missing),
- * "unknown" (429, a 5xx or 400 that says nothing about the model, a network error, the timeout).
- * Only "unavailable" refuses a rung. 2026-11-30, live gateway: one model answers 400
- * `Invalid 'max_output_tokens'` for a healthy model, and a bogus id answers 503
- * `{"code":"model_not_found"}` -- which is why the classifier reads the body instead of trusting
- * the status alone, and why the probe asks for 16 tokens instead of 1.
+ * Primary model selection and opt-in diagnostic probe (never changes a binding).
  * ------------------------------------------------------------------------------------------- */
-const AGENT_DEAD_TTL_MS = 600_000
 const AGENT_PROBE_TTL_MS = 300_000
 const AGENT_PROBE_DEFAULT_MS = 2500
-const AGENT_HEAL_INTERVAL_MS = 600_000
 /** Bodies that mean "this model id does not exist here", not "your request body was wrong". */
 const MODEL_GONE_TEXT =
   /model[_ -]?not[_ -]?found|no such model|unknown model|invalid model|does not exist|no available channel|unsupported model|not found[^.]*\bmodel\b|\bmodel\b[^.]*not found|模型不存在|模型不可用|无效的模型/i
+/**
+ * 429 bodies that mean "this account's quota is used up", not "you are going too fast". Measured
+ * on a gateway: `{"code":"USAGE_LIMIT_EXCEEDED","message":"error: code=429
+ * reason=\"DAILY_LIMIT_EXCEEDED\" message=\"daily usage limit exceeded\""}`.
+ * A plain 429 without this text stays "unknown".
+ */
+const QUOTA_EXHAUSTED_TEXT =
+  /USAGE_LIMIT_EXCEEDED|DAILY_LIMIT_EXCEEDED|insufficient_quota|quota[_ -]?(?:exceeded|exhausted)|exceeded (?:your )?(?:current )?quota|daily usage limit|usage limit exceeded|用量已用尽|额度已用尽|配额已用尽/i
 const probeCache = new Map() // ref -> { at, verdict: { ok: boolean, kind, reason } }
 const probeInflight = new Map() // ref -> Promise<verdict>, so two attempts share one request
-const deadModels = new Map()
 const agentBoundRefs = new Map() // agentID -> ref this plugin actually wrote
-/**
- * role -> refused reasons, for the roles whose whole chain was refused last attempt. A role that is
- * merely `""` / inherit is NOT here: following the session model is what the user asked for. This
- * is the wound the prompt-time heal looks for,
- * because a refused chain is exactly what a recovered gateway turns back into a binding.
- */
-const woundedRoles = new Map()
-const pendingRoles = new Map()
-const roleOutcomes = new Map()
+let agentSelectionByContext = new WeakMap()
+let modelNoticesByContext = new WeakMap()
 const pendingRetries = new Map()
-let lastHealAt = 0 // when the last self-heal bind was started, for the throttle
-let healInflight = false // one self-heal at a time; the prompt hook is not allowed to stack them
 
 function agentProbeEnabled() {
   const raw = String(process.env.ROUTER_KIT_T_AGENT_PROBE ?? "").trim().toLowerCase()
@@ -1688,40 +1623,21 @@ function agentProbeTimeoutMs() {
   return Number.isFinite(value) && value > 0 ? value : AGENT_PROBE_DEFAULT_MS
 }
 
-function agentDeadTtlMs() {
-  const value = Number(String(process.env.ROUTER_KIT_T_AGENT_DEAD_TTL_MS ?? "").trim())
-  return Number.isFinite(value) && value > 0 ? value : AGENT_DEAD_TTL_MS
+export function modelUnavailableText(role, ref, reason) {
+  return `主模型不可用：角色 ${role}，模型 ${JSON.stringify(ref.slice(0, 200))}，原因：${reason}。请到 Router 设置页修改主模型，或改成「跟随会话」。`
 }
 
-function agentHealIntervalMs() {
-  const raw = String(process.env.ROUTER_KIT_T_AGENT_HEAL_MS ?? "").trim().toLowerCase()
-  if (raw === "0" || raw === "false" || raw === "off") return 0
-  const value = Number(raw)
-  return Number.isFinite(value) && value > 0 ? value : AGENT_HEAL_INTERVAL_MS
-}
-
-/** True while a ref still carries its dead mark. Expired marks are swept on read. */
-function isDeadRef(ref) {
-  const at = deadModels.get(ref)
-  if (at === undefined) return false
-  if (Date.now() - at < agentDeadTtlMs()) return true
-  deadModels.delete(ref)
-  return false
-}
-
-/**
- * One role's value -> ordered rungs. `["a/b", "c/d"]` -> ["a/b", "c/d", "inherit"]; a bare string
- * keeps its old meaning; an array already ending in an inherit marker is not given a second one.
- */
-export function agentRungs(value) {
-  const list = Array.isArray(value) ? value : [value]
-  // A non-string item is a typo, not a model: it becomes the inherit end, which stops the walk.
-  const rungs = list.map((item) => {
-    const text = typeof item === "string" ? item.trim() : ""
-    return INHERIT_VALUES.has(text.toLowerCase()) ? "inherit" : text
-  })
-  if (rungs.length === 0 || rungs[rungs.length - 1] !== "inherit") rungs.push("inherit")
-  return rungs
+function notifyModelUnavailable(ctx, sessionID, role, ref, reason) {
+  if (!sessionID) return
+  let seen = modelNoticesByContext.get(ctx)
+  if (!seen) modelNoticesByContext.set(ctx, seen = new Set())
+  const key = JSON.stringify([sessionID, role, ref, reason])
+  if (seen.has(key)) return
+  seen.add(key)
+  const text = modelUnavailableText(role, ref, reason)
+  statusByContext.get(ctx)?.notice(sessionID, text)
+  void Promise.resolve().then(() => ctx.session?.synthetic?.({ sessionID, text }))
+    .catch(error => log(`agent models: unavailable notice failed (${message(error)})`))
 }
 
 /** baseURL + key for one provider, from the same two sources the judge key uses. Either may be "". */
@@ -1749,6 +1665,9 @@ export function probeVerdict(status, bodyText) {
   if (status >= 200 && status < 300) return { ok: true, kind: "ok", reason: `HTTP ${status}` }
   if (status === 401 || status === 403) return { ok: false, kind: "unavailable", reason: `HTTP ${status} (auth)` }
   if (status === 404) return { ok: false, kind: "unavailable", reason: "HTTP 404 (not found)" }
+  if (status === 429 && QUOTA_EXHAUSTED_TEXT.test(text)) {
+    return { ok: false, kind: "unavailable", reason: "HTTP 429 (quota exhausted)" }
+  }
   if (status === 400 || (status >= 500 && status < 600)) {
     return MODEL_GONE_TEXT.test(text)
       ? { ok: false, kind: "unavailable", reason: `HTTP ${status} (model not available)` }
@@ -1826,69 +1745,36 @@ function reportProbe(ref, verdict) {
   warnOnce(`agent-probe:${ref}:${verdict.kind}:${verdict.reason}`, `agent models: diagnostic probe ${ref}: ${verdict.reason}`)
 }
 
-/**
- * Resolve every role's chain to one target. Surviving refs may be probed in a detached diagnostic
- * round; probe results never influence the walk. `targets` maps role -> rung;
- * `unbound` maps role -> the reasons its rungs were refused, so the caller can warn once.
- */
-async function resolveAgentTargets(roles, available) {
-  const plans = []
+function resolveAgentTargets(roles, available) {
+  const targets = new Map()
+  const unbound = new Map()
+  const pending = new Map()
   const toProbe = agentProbeEnabled() ? new Set() : null
   for (const [role, value] of Object.entries(roles)) {
-    const steps = []
-    for (const rung of agentRungs(value)) {
-      const text = String(rung ?? "").trim()
-      if (INHERIT_VALUES.has(text.toLowerCase())) {
-        steps.push({ kind: "inherit" })
-        break
-      }
-      const parsed = parseModelRef(text)
-      if (!parsed) {
-        steps.push({ kind: "refused", ref: text || "(empty)", why: "not <provider>/<model>" })
-        continue
-      }
-      const ref = `${parsed.providerID}/${parsed.id}`
-      if (isDeadRef(ref)) {
-        steps.push({ kind: "refused", ref, why: "marked dead by a recent failure" })
-        continue
-      }
-      if (!available.has(ref)) {
-        const pending = declaredModelRef(ref)
-        steps.push({ kind: pending ? "pending" : "refused", ref, why: pending ? "declared, runtime not yet listed" : "not listed by the runtime; not declared" })
-        continue
-      }
-      if (toProbe) toProbe.add(ref)
-      steps.push({ kind: "rung", ref, providerID: parsed.providerID, id: parsed.id })
+    const text = rolePrimary(value)
+    if (INHERIT_VALUES.has(text.toLowerCase())) {
+      unbound.set(role, { state: 'inherit', reason: '跟随会话或 Agent 设置' })
+      continue
     }
-    plans.push({ role, steps })
+    const parsed = parseModelRef(text)
+    if (!parsed) {
+      unbound.set(role, { state: 'refused', ref: text, reason: '格式错误（需要 provider/model）' })
+      continue
+    }
+    const ref = `${parsed.providerID}/${parsed.id}`
+    if (!available.has(ref)) {
+      if (declaredModelRef(ref)) pending.set(role, { state: 'pending', ref, reason: '配置声明但 runtime 未确认' })
+      else unbound.set(role, { state: 'refused', ref, reason: '配置未声明' })
+      continue
+    }
+    toProbe?.add(ref)
+    targets.set(role, { ...parsed, ref })
   }
 
   if (toProbe?.size) {
     void Promise.allSettled([...toProbe].map(async ref => reportProbe(ref, await probeModelRef(ref))))
   }
 
-  const targets = new Map()
-  const unbound = new Map()
-  const pending = new Map()
-  for (const { role, steps } of plans) {
-    const refused = []
-    let picked = null
-    for (const step of steps) {
-      if (step.kind === "inherit") break
-      if (step.kind === "pending") {
-        pending.set(role, step)
-        break
-      }
-      if (step.kind === "refused") {
-        refused.push(`${step.ref}: ${step.why}`)
-        continue
-      }
-      picked = step
-      break
-    }
-    if (picked) targets.set(role, picked)
-    else if (!pending.has(role)) unbound.set(role, refused)
-  }
   return { targets, unbound, pending }
 }
 
@@ -1952,35 +1838,58 @@ function cancelPendingRetry(ctx) {
   pendingRetries.delete(ctx)
 }
 
-function schedulePendingRetry(ctx, pending, available) {
+function observeModelSelection(ctx, sessionID, roleFilter) {
+  const selection = agentSelectionByContext.get(ctx)
+  if (!sessionID || !selection || selection.roles !== runtimeRoleMap) return
+  for (const [role, step] of selection.steps) {
+    if (roleFilter && role !== roleFilter) continue
+    if (step.state === 'refused') notifyModelUnavailable(ctx, sessionID, role, step.ref, step.noticeReason ?? step.reason)
+    if (step.state === 'pending') pendingRetries.get(ctx)?.sessions.set(JSON.stringify([sessionID, role]), [sessionID, role, step.ref])
+  }
+}
+
+const pendingUnavailable = step => ({ ...step, state: 'refused', reason: '已声明，但重试结束后仍不在运行时清单' })
+
+function exhaustPendingRetry(ctx, retry, detail) {
+  retry.exhausted = true
+  clearTimeout(retry.timer)
+  clearTimeout(retry.deadline)
+  const selection = agentSelectionByContext.get(ctx)
+  if (!selection || selection.roles !== runtimeRoleMap) return
+  for (const [role, step] of selection.steps) {
+    if (step.state !== 'pending') continue
+    log(`agent models: role=${role} pending(declared, runtime not yet listed; ${detail})`)
+    selection.steps.set(role, pendingUnavailable(step))
+  }
+  for (const [sessionID, role, ref] of retry.sessions.values()) {
+    const step = selection.steps.get(role)
+    if (step?.ref === ref && step.state === 'refused') notifyModelUnavailable(ctx, sessionID, role, ref, step.reason)
+  }
+  retry.sessions.clear()
+}
+
+function schedulePendingRetry(ctx, pending) {
   if (!pending.size) { cancelPendingRetry(ctx); return }
   const signature = JSON.stringify([...pending].map(([role, step]) => [role, step.ref]))
   let retry = pendingRetries.get(ctx)
+  const previousSessions = retry?.sessions
   if (retry && retry.signature !== signature) { cancelPendingRetry(ctx); retry = null }
   if (process.env.ROUTER_KIT_T_PENDING_RETRY?.trim() === '0') return
   if (!retry) {
-    retry = { signature, attempts: 0, exhausted: false, timer: null, deadline: null }
+    const sessions = new Map([...(previousSessions ?? [])].filter(([, [, role, ref]]) => pending.get(role)?.ref === ref))
+    retry = { signature, attempts: 0, exhausted: false, timer: null, deadline: null, sessions }
     pendingRetries.set(ctx, retry)
-    retry.deadline = setTimeout(() => {
-      retry.exhausted = true
-      clearTimeout(retry.timer)
-      for (const [role, step] of pending) {
-        if (pendingRoles.get(role)?.ref !== step.ref) continue
-        log(`agent models: role=${role} pending(declared, runtime not yet listed; retry deadline)`)
-      }
-    }, 10000)
+    retry.deadline = setTimeout(() => exhaustPendingRetry(ctx, retry, 'retry deadline'), 10000)
     retry.deadline.unref?.()
   }
   if (retry.exhausted) {
+    const selection = agentSelectionByContext.get(ctx)
+    for (const [role, step] of pending) selection.steps.set(role, pendingUnavailable(step))
     return
   }
   if (retry.timer) return
   if (retry.attempts >= 3) {
-    retry.exhausted = true
-    clearTimeout(retry.deadline)
-    for (const [role] of pending) {
-      log(`agent models: role=${role} pending(declared, runtime not yet listed; retries exhausted)`)
-    }
+    exhaustPendingRetry(ctx, retry, 'retries exhausted')
     return
   }
   const configured = Number(process.env.ROUTER_KIT_T_PENDING_RETRY_MS)
@@ -2061,7 +1970,7 @@ function clearDraftModel(draft) {
  * Read the role map and push it into the agent registry. Return targets missing from the
  * registry so startup can retry after the host loads the agent definitions.
  */
-export async function bindAgentModels(ctx, reason = "manual", retryToken = null) {
+export async function bindAgentModels(ctx, reason = "manual", retryToken = null, sessionID = "", roleFilter) {
   try {
     if (String(process.env.ROUTER_KIT_T_AGENT_MODELS ?? "").trim() === "0") {
       log(`agent models: disabled (ROUTER_KIT_T_AGENT_MODELS=0) -- ${reason} attempt skipped, role map not read`)
@@ -2082,45 +1991,27 @@ export async function bindAgentModels(ctx, reason = "manual", retryToken = null)
       log(`agent models: no role to bind in ${agentModelsPath()} (${reason})`)
       return
     }
+    const available = await availableModelRefs(ctx)
+    if (roles !== runtimeRoleMap || (retryToken && (pendingRetries.get(ctx) !== retryToken || retryToken.exhausted))) return // 旧绑定不得覆盖新配置或超时后的状态
+    const { targets, unbound, pending } = resolveAgentTargets(kitRoles, available)
+    agentSelectionByContext.set(ctx, { roles, steps: new Map([...unbound, ...pending]) })
+    for (const [role, step] of pending) {
+      log(`agent models: role=${role} pending(declared, runtime not yet listed) ref=${step.ref}`)
+    }
+    schedulePendingRetry(ctx, pending)
+    for (const [role, step] of unbound) {
+      if (step.state === 'inherit') {
+        log(`agent models: role=${role} follows the session model (inherit)`)
+        continue
+      }
+      if (step.reason === '配置未声明') step.noticeReason = '不在运行时清单，配置也未声明'
+      log(`agent models: role=${role} refused(${step.reason}) ref=${JSON.stringify(step.ref)}`)
+    }
+    observeModelSelection(ctx, sessionID, roleFilter)
     if (typeof ctx?.agent?.transform !== "function") {
       log(`agent models: ctx.agent.transform is unavailable (${reason}) -- nothing bound`)
       return
     }
-    const available = await availableModelRefs(ctx)
-    if (roles !== runtimeRoleMap || (retryToken && (pendingRetries.get(ctx) !== retryToken || retryToken.exhausted))) return // 旧绑定不得覆盖新配置或超时后的状态
-    // Three gates per rung: parses, is listed, and is not dead. The
-    // first rung that clears all of them wins; a role with none left follows the session model.
-    const { targets, unbound, pending } = await resolveAgentTargets(kitRoles, available)
-    if (roles !== runtimeRoleMap || (retryToken && (pendingRetries.get(ctx) !== retryToken || retryToken.exhausted))) return
-    for (const role of Object.keys(kitRoles)) {
-      if (!pending.has(role)) pendingRoles.delete(role)
-    }
-    for (const [role, step] of pending) {
-      woundedRoles.delete(role)
-      pendingRoles.set(role, { state: 'pending', reason: '配置声明但 runtime 未确认', ref: step.ref })
-      log(`agent models: role=${role} pending(declared, runtime not yet listed) ref=${step.ref}`)
-    }
-    schedulePendingRetry(ctx, pending, available)
-    for (const [role, refused] of unbound) {
-      if (refused.length === 0) {
-        woundedRoles.delete(role)
-        roleOutcomes.set(role, { state: 'inherit', reason: '跟随会话或 Agent 设置' })
-        log(`agent models: role=${role} follows the session model (inherit)`)
-        continue
-      }
-      woundedRoles.set(role, refused)
-      const text = refused.join('; ')
-      const category = text.includes('marked dead') ? '最近请求失败' : text.includes('not <provider>/<model>') ? '格式错误' : '配置未声明'
-      roleOutcomes.set(role, { state: 'refused', reason: category })
-      log(`agent models: role=${role} refused(${category}) ${text}`)
-      warnOnce(
-        `agent-models-chain:${role}:${refused.join("|")}`,
-        `agent models: role=${role} has no usable rung -- it follows the session model (${refused.join("; ")})`,
-      )
-    }
-    // A role the chain resolved for is no longer wounded, even if the registry write below does
-    // not land: the wound is "no usable rung", not "the registry did not have the agent yet".
-    for (const role of targets.keys()) { woundedRoles.delete(role); roleOutcomes.delete(role) }
     if (targets.size === 0) {
       log(`agent models: no requested model is available (${reason}) -- nothing bound`)
     }
@@ -2129,7 +2020,7 @@ export async function bindAgentModels(ctx, reason = "manual", retryToken = null)
     let binding = agentBindingTransforms.get(ctx)
     const targetRows = [...targets.entries()].map(([id, target]) => [id, target.ref]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     const unboundRows = [...unbound.keys()].sort()
-    const configSignature = JSON.stringify([roleConfig.roles ?? {}, roleConfig.commonFallback ?? ''])
+    const configSignature = JSON.stringify(roleConfig.roles ?? {})
     const targetSignature = JSON.stringify([configSignature, targetRows, unboundRows])
     const apply = (editor) => {
       if (binding.released) return
@@ -2142,9 +2033,8 @@ export async function bindAgentModels(ctx, reason = "manual", retryToken = null)
         if (!agentID) continue
         if (!targets.has(agentID)) {
           seen.add(agentID)
-          // No usable rung. Undo our own earlier write so the agent inherits again; a model the
+          // No usable primary. Undo our own earlier write; a model the
           // user set themselves is never touched, and a role we never wrote is not even updated.
-          const refused = unbound.get(agentID) ?? []
           const mine = agentBoundRefs.get(agentID)
           if (!mine) continue
           try {
@@ -2262,103 +2152,6 @@ function startAgentBinding(ctx) {
   return { started, refresh }
 }
 
-/* ---------------------------------------------------------------------------------------------
- * Prompt-time self-heal
- *
- * A chain refused because the gateway was down stays refused until the process restarts without
- * this recurring check. The prompt hook is the only recurring moment available, and it is on
- * the hot path -- so the scan here is a couple of Map walks, never a network call. The rebind
- * itself stays detached, exactly like every other bind attempt.
- *
- * Bounded by construction: one heal per AGENT_HEAL_INTERVAL_MS (10 min), and one in flight. A
- * healthy process pays one Map iteration per prompt and writes no log line.
- * ------------------------------------------------------------------------------------------- */
-/**
- * Cheap scan of refused role chains -> a reason string, or null.
- */
-export function agentHealReason() {
-  const wounds = []
-  try {
-    for (const [ref, at] of deadModels) {
-      if (Date.now() - at >= agentDeadTtlMs()) {
-        deadModels.delete(ref)
-        wounds.push(`dead mark expired: ${ref}`)
-      }
-    }
-    for (const [role, refused] of woundedRoles) {
-      if (Array.isArray(refused) && refused.length > 0) wounds.push(`unbound: ${role}`)
-    }
-  } catch {
-    return null
-  }
-  return wounds.length > 0 ? wounds.join("; ") : null
-}
-
-/**
- * The heal asks "did the gateway change its mind", so the cached refusals are the stale evidence it
- * must not reuse -- dropping them costs nothing, the rebind re-probes on its own. Positive and
- * "unknown" verdicts stay cached; they are not the doubt.
- */
-function dropRefusalVerdicts() {
-  try {
-    for (const [ref, entry] of probeCache) {
-      if (entry?.verdict?.kind === "unavailable") probeCache.delete(ref)
-    }
-  } catch {
-    // A cache that will not shrink only costs one stale probe, never a broken turn.
-  }
-}
-
-/** Prompt-time entry point. Never throws, never awaits, never logs when there is no wound. */
-function maybeHealAgentModels(ctx) {
-  try {
-    // Binding switched off by config: a heal would re-bind against the user's wish, and the
-    // leftover wounds would otherwise buy one log line every interval forever.
-    if (String(process.env.ROUTER_KIT_T_AGENT_MODELS ?? "").trim() === "0") return
-    // Self-heal: off entirely at interval 0, at most one per interval, one in flight at a time.
-    const interval = agentHealIntervalMs()
-    if (interval <= 0 || healInflight) return
-    if (Date.now() - lastHealAt < interval) return
-    const reason = agentHealReason()
-    if (!reason) return
-    lastHealAt = Date.now()
-    healInflight = true
-    dropRefusalVerdicts()
-    log(`agent models: self-heal triggered (${reason})`)
-    void bindAgentModels(ctx, "self-heal")
-      .catch((error) => log(`agent models: self-heal failed (${message(error)})`))
-      .finally(() => {
-        healInflight = false
-      })
-  } catch (error) {
-    healInflight = false
-    log(`agent models: self-heal check failed (${message(error)}) -- nothing healed`)
-  }
-}
-
-const REF_FAILURE_WINDOW_MS = 10 * 60 * 1000
-const DEMOTE_AFTER_DEFAULT = 2
-/** ref -> timestamps of the counted failures still inside the window. In-process only. */
-const refFailures = new Map()
-
-/** How many counted failures demote. 0 disables the rule; a bad value falls back to the default. */
-function demoteAfter() {
-  const raw = String(process.env.ROUTER_KIT_T_DEMOTE_AFTER ?? "").trim()
-  if (raw === "") return DEMOTE_AFTER_DEFAULT
-  const value = Number(raw)
-  if (!Number.isFinite(value) || value < 0) return DEMOTE_AFTER_DEFAULT
-  return Math.floor(value)
-}
-
-/** Record one counted failure for `ref` and return how many landed inside the window. */
-function noteRefFailure(ref) {
-  const now = Date.now()
-  const kept = (refFailures.get(ref) ?? []).filter((at) => now - at < REF_FAILURE_WINDOW_MS)
-  kept.push(now)
-  refFailures.set(ref, kept)
-  return kept.length
-}
-
 /** One candidate error field -> text. A body may arrive as an object; cap it so nothing balloons. */
 function errorText(value) {
   if (typeof value === "string") return value
@@ -2370,68 +2163,6 @@ function errorText(value) {
     }
   }
   return ""
-}
-
-async function demoteAgentModel(ctx, agentID, ref, verdict) {
-  if (agentBoundRefs.get(agentID) !== ref || isDeadRef(ref)) return
-  deadModels.set(ref, Date.now())
-  refFailures.delete(ref)
-  warnOnce(
-    `agent-models-demoted:${ref}`,
-    `agent models: role=${agentID} lost ${ref} (${verdict.reason}) -- marked dead for 10 min, falling back along its rungs`,
-  )
-  try {
-    const roles = loadAgentRoles()
-    const available = await availableModelRefs(ctx)
-    let target = null
-    if (available.size > 0) {
-      const resolved = await resolveAgentTargets({ [agentID]: roles[agentID] }, available)
-      target = resolved.targets.get(agentID) ?? null
-      const refused = resolved.unbound.get(agentID) ?? []
-      if (target || refused.length === 0) woundedRoles.delete(agentID)
-      else woundedRoles.set(agentID, refused)
-    }
-    let outcome = "inherit"
-    let refusedWrite = false
-    let changed = false
-    await ctx.agent.transform((editor) => {
-      editor.update(agentID, (draft) => {
-        if (agentBoundRefs.get(agentID) !== ref || oldModelRef(draft) !== ref) return
-        if (target) {
-          draft.model = { providerID: target.providerID, id: target.id }
-          agentBoundRefs.set(agentID, target.ref)
-          outcome = target.ref
-          changed = true
-          return
-        }
-        if (!clearDraftModel(draft)) {
-          refusedWrite = true
-          return
-        }
-        agentBoundRefs.delete(agentID)
-        changed = true
-      })
-    })
-    if (refusedWrite) {
-      log(`agent models: role=${agentID} demoted ${ref} but draft.model could not be removed -- the dead mark alone must carry it`)
-      return
-    }
-    if (!changed) return
-    if (typeof ctx?.agent?.reload === "function") {
-      try {
-        await ctx.agent.reload()
-      } catch (error) {
-        log(`agent models: agent reload after demoting ${ref} failed (${message(error)}) -- new sessions may need a restart`)
-      }
-    }
-    log(`agent models: role=${agentID} demoted ${ref} -> ${outcome} (new subagent sessions ${target ? "use the next rung" : "inherit the session model"})`)
-  } catch (error) {
-    // The dead mark stays: the next bind attempt skips this ref even if this write failed.
-    warnOnce(
-      `agent-models-demote-failed:${agentID}:${ref}`,
-      `agent models: role=${agentID} could not be moved off ${ref} (${message(error)}) -- the ref stays marked dead, new sessions may still fail until the next bind`,
-    )
-  }
 }
 
 /* ---------------------------------------------------------------------------------------------
@@ -2500,17 +2231,11 @@ export function handleRetry(event) {
   return true
 }
 
-/**
- * Register the retry hook that drives demotion. Independent of the routing mode -- binding runs in
- * Its failure path is registered alongside the gate. A host without the hook, or a hook that throws,
- * costs one log line: the session is never allowed to be affected by this.
- */
-async function registerAgentDemotion(ctx) {
+/** Network backoff is independent of the notice path; only the host decides non-network retries. */
+async function registerAgentRetry(ctx) {
   if (typeof ctx?.session?.hook !== "function") return
   try {
     await ctx.session.hook("retry", (event) => {
-      // Backoff first, in its own guard: a failure here must cost neither the demotion path nor
-      // the request itself.
       try {
         handleRetry(event)
       } catch (error) {
@@ -2525,7 +2250,6 @@ async function registerAgentDemotion(ctx) {
         const bound = agentBoundRefs.get(agentID)
         // Only a failure of the ref this plugin wrote is ours to act on; a user-picked model is not.
         if (!bound || bound !== ref) return
-        if (isDeadRef(ref)) return
         const error = event?.error ?? {}
         if (isNetworkTransportError(error) || error?.type === "provider.transport" || /timeout|timed out/i.test(String(error?.message ?? "")) || /timeout/i.test(String(error?.name ?? ""))) return
         const status = Number(error?.status ?? error?.statusCode ?? 0)
@@ -2536,42 +2260,14 @@ async function registerAgentDemotion(ctx) {
           .filter((part) => part)
           .join(" ")
         const verdict = probeVerdict(status, text)
-        if (verdict.kind === "unavailable") {
-          // Detached on purpose: the retry decision must not wait on a registry write.
-          void demoteAgentModel(ctx, agentID, ref, verdict).catch((failure) =>
-            log(`agent models: demotion of ${ref} failed (${message(failure)})`),
-          )
-          return
-        }
-        // A 5xx, or a 400 whose text says nothing about the model, is the blind spot: the gateway can
-        // answer a dead model with no body at all. Count it per ref and demote on the count.
-        const parameterError = status === 400 && /invalid.{0,40}(parameter|argument|field|token|request)|(?:parameter|argument|field).{0,40}(invalid|missing|required|unsupported)|max_output_tokens/i.test(text)
-        const counted = !parameterError && (status === 400 || (status >= 500 && status < 600))
-        if (!counted) {
-          log(`agent models: retry agent=${agentID} ref=${ref} status=${status || "?"} (${verdict.reason}) -- no demotion`)
-          return
-        }
-        const threshold = demoteAfter()
-        const hits = noteRefFailure(ref)
-        if (threshold === 0 || hits < threshold) {
-          log(
-            `agent models: retry agent=${agentID} ref=${ref} status=${status} (${verdict.reason}) -- failure ${hits}${threshold === 0 ? " (two-strike rule off)" : `/${threshold}`}, no demotion yet`,
-          )
-          return
-        }
-        // Detached on purpose: the retry decision must not wait on a registry write.
-        void demoteAgentModel(ctx, agentID, ref, {
-          ok: false,
-          kind: "unavailable",
-          reason: `HTTP ${status} x${hits} in ${REF_FAILURE_WINDOW_MS / 60000} min (no model text)`,
-        }).catch((failure) => log(`agent models: demotion of ${ref} failed (${message(failure)})`))
+        if (verdict.kind === "unavailable") notifyModelUnavailable(ctx, String(event?.sessionID ?? ""), agentID, ref, verdict.reason)
       } catch (error) {
-        log(`agent models: retry hook failed (${message(error)}) -- nothing demoted`)
+        log(`agent models: retry notice failed (${message(error)})`)
       }
     })
-    log("hook registered: retry (agent model demotion)")
+    log("hook registered: retry (network backoff, model notice)")
   } catch (error) {
-    log(`agent demotion registration failed (${message(error)}) -- a failed model is only reported, never demoted`)
+    log(`agent retry registration failed (${message(error)})`)
   }
 }
 
@@ -5571,7 +5267,7 @@ function rowNamesWorker(row, agent) {
 }
 
 /** Rejection text for a dispatch not backed by a todo.md row, or null to let it through. Never throws. */
-function orchestrationVerdict(event, base) {
+function orchestrationVerdict(event, base, locate) {
   if (String(process.env.ROUTER_KIT_T_ORCH_GATE ?? "").trim() === "0") return null
   const agent = String(event?.input?.agent ?? "")
   // rt-advisor 直接放行：这张表就是 rt-advisor 的产物，出表之前不可能有它自己的行；而门 C 又要求
@@ -5588,10 +5284,8 @@ function orchestrationVerdict(event, base) {
     return null
   }
   try {
-    let text
-    try {
-      text = readFileSync(path, "utf8")
-    } catch {
+    const text = locate().plan.text
+    if (text === undefined) {
       // 缺表不再拒派：拒派会把整条流水线锁死（派不出活 -> 永远没人去补表），而"下次必须补表"
       // 靠 warnOnce 一行提示。缺列 / 缺行仍然拒——那是表写了但写错。
       warnOnce(`orch-gate-missing:${path}`, "未找到 .router/todo.md，本次放行，下次派工前必须补表")
@@ -5612,6 +5306,10 @@ function orchestrationVerdict(event, base) {
     if (!hit) {
       log(`gate=orch decision=reject reason=no-row -- no row for ${agent || "(empty)"} (first line: ${firstLine || "-"}) in ${path}`)
       return `表里没有这一片（${agent || "(空)"}${firstLine ? `：「${firstLine}」` : ""}），先补行再派：${TODO_HEADER_HINT}。`
+    }
+    const located = locate().located
+    if (!located.row && ["ambiguous", "wrong-id"].includes(located.why)) {
+      return `表里没有这一片或无法唯一绑定片号（${agent || "(空)"}），请核对首行片号与任务表。`
     }
     return null
   } catch (error) {
@@ -5662,12 +5360,14 @@ function readTodoPlan(base, sessionID) {
     return { ok: false, path, reason: "missing", base }
   }
   try {
-    const { header, rows } = parseTodoTable(text)
-    if (!header) return { ok: false, path, reason: "no-header", base }
+    const blocks = todoTableBlocks(text.split(/\r?\n/)).filter((block) => isTodoTableHeader(block.header))
+    const header = blocks[0]?.header ?? null
+    const rows = blocks.flatMap((block) => block.rows)
+    if (!header) return { ok: false, path, reason: "no-header", base, text }
     if (TODO_REQUIRED_COLUMNS.some((column) => !header.includes(column))) {
-      return { ok: false, path, reason: "missing-columns", base }
+      return { ok: false, path, reason: "missing-columns", base, text }
     }
-    return { ok: true, path, header, rows, base }
+    return { ok: true, path, header, rows, base, text, blocks }
   } catch {
     return { ok: false, path, reason: "error", base }
   }
@@ -5959,10 +5659,28 @@ function planLocator(base, agent, sessionID, prompt) {
   let memo = null
   return () => {
     if (memo) return memo
-    const plan = readTodoPlan(base, sessionID)
-    memo = plan.ok
-      ? { plan, located: dispatchRow(plan.rows, plan.header, agent, prompt) }
-      : { plan, located: { row: null, why: plan.reason } }
+    let plan = readTodoPlan(base, sessionID)
+    if (!plan.ok) return (memo = { plan, located: { row: null, why: plan.reason } })
+    const first = firstLineOf(prompt).replace(/^\s*\[(?:exec|verify|plan)\]\s*/i, "")
+    const explicit = /^\s*(?:片号\s*[：:]\s*)?(?:#\d{1,3}(?![\d.])|第\s*\d{1,3}\s*片|\d{1,3}\s*片)/.exec(first)
+    const ids = explicit ? promptSliceIds(explicit[0]) : []
+    let located
+    let block = null
+    if (ids.length || plan.blocks.length > 1) {
+      const numbered = ids.length ? plan.rows.filter((row) => ids.includes(todoRowId(row))) : []
+      const hits = plan.blocks.flatMap((candidate) => candidate.rows
+        .filter((row) => rowNamesWorker(row, agent) && !cellEmpty(row["片"]) && (!ids.length || ids.includes(todoRowId(row))))
+        .map((row) => ({ row, block: candidate })))
+      if (numbered.length > 1 || hits.length !== 1) located = { row: null, why: numbered.length > 1 || hits.length ? "ambiguous" : ids.length ? "wrong-id" : "no-row" }
+      else {
+        block = hits[0].block
+        located = { row: hits[0].row, why: ids.length ? "prompt" : "only", index: block.rows.indexOf(hits[0].row) }
+      }
+    } else {
+      block = plan.blocks[0]
+      located = dispatchRow(plan.rows, plan.header, agent, "")
+    }
+    memo = { plan, located, block }
     return memo
   }
 }
@@ -6573,12 +6291,12 @@ function autoPlanAllowed(base, event, block) {
     [...selectedActions].every((action) => dispatchedActions.has(action))
 }
 
-function planGateVerdict(event, base) {
+function planGateVerdict(event, base, locate) {
   if (String(process.env.ROUTER_KIT_T_PLAN_GATE ?? "").trim() === "0") return null
   const agent = String(event?.input?.agent ?? "")
   if (agent === ADVISOR_AGENT) return null
   try {
-    const plan = readTodoPlan(base, event?.sessionID)
+    const { plan, block: current } = locate()
     if (!plan.ok) {
       const label = PLAN_SKIP_REASONS[plan.reason] ?? plan.reason
       log(`gate=plan decision=allow reason=no-advisor-row -- plan gate: ${label} -- passing the dispatch through`)
@@ -6588,15 +6306,7 @@ function planGateVerdict(event, base) {
       )
       return null
     }
-    const blocks = todoTableBlocks(readFileSync(plan.path, "utf8").split(/\r?\n/))
-      .filter((block) => isTodoTableHeader(block.header) && TODO_REQUIRED_COLUMNS.every((column) => block.header.includes(column)))
-    const prompt = dispatchPromptText(event)
-    const ids = promptSliceIds(prompt)
-    const matching = blocks.filter((block) => {
-      const located = dispatchRow(block.rows, block.header, agent, prompt)
-      return located.row && (!ids.length || ids.includes(todoRowId(located.row)) )
-    })
-    const current = matching.length === 1 ? matching[0] : null
+    const blocks = plan.blocks
     if (!current && blocks.length > 1) return `没先规划：无法将当前派工唯一绑定到任务表，请先派 rt-advisor 出方案。`
     const rows = current?.rows ?? plan.rows
     if (rows.length < 2) {
@@ -6879,6 +6589,11 @@ const INFLIGHT_STALE_DEFAULT_MS = 15 * 60 * 1000
  */
 const PENDING_EMPTY_GRACE_MS = 2 * 60 * 1000
 const inflight = new Map()
+/**
+ * 派工代次表（进程内，与 inflight 同寿命）：`<parentSessionID>|<taskKey>` -> {attempt, childSessionID}。
+ * 只有 `trackInflight` 写它。不用它存状态——状态永远从 inflight 记录派生，这张表只管"第几次"。
+ */
+const taskAttempts = new Map()
 let inflightTimer = null
 /** 巡检要能主动提醒 router：setup 时把 ctx 记下来，惰性取 `session.synthetic`。 */
 let sessionCtx = null
@@ -7058,6 +6773,13 @@ function pruneInflight(mono = monoNow()) {
       dropped += 1
       continue
     }
+    // 已判 unknown 的记录：不占名额、不再提醒，只按"从判死时刻起"再留一个窗口。
+    if (record?.unknown === true) {
+      if (mono - Number(record.unknownMono ?? record.atMono ?? mono) < INFLIGHT_DEAD_MS) continue
+      inflight.delete(key)
+      dropped += 1
+      continue
+    }
     const deadMs = inflightDeadMs(record)
     const parent = String(record?.parentSessionID ?? "")
     const agent = String(record?.agent ?? "")
@@ -7081,9 +6803,20 @@ function pruneInflight(mono = monoNow()) {
       continue
     }
     if (!(age >= deadMs)) continue
-    inflight.delete(key)
-    if (record.notifiedComplete !== true) statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：记录已回收，未确认停止。请核对已有产出。`)
-    dropped += 1
+    // 已收到回执的正式记录：结局已知，过期就回收（保留旧行为）。
+    if (record.completeState != null && record.completeState !== "") {
+      inflight.delete(key)
+      if (record.notifiedComplete !== true) statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：记录已回收，未确认停止。请核对已有产出。`)
+      dropped += 1
+      continue
+    }
+    // 正式记录过判死线但没有回执：不知道它是否还在跑。不再直接删，改标 unknown——
+    // 不占并发名额（容量记账），但仍占文件冲突（不变量：容量释放 ≠ 停止证明 ≠ 可重派）。
+    record.unknown = true
+    record.unknownMono = mono
+    record.unknownSince = Date.now()
+    statusByContext.get(record.owner)?.notice(parent,`${record.slice || agent}：已过判死线，未确认停止（unknown）。名额已释放，但同一份文件仍不许并行写，请核对实际产出。`)
+    log(`inflight unknown: parent=${parent} agent=${agent} child=${record.childSessionID} 超判死线 ${Math.round(age / 1000)}s -- 标 unknown，不占名额、仍占冲突`)
   }
   return dropped
 }
@@ -7094,7 +6827,8 @@ function inflightCount(sessionID) {
   const parent = String(sessionID ?? "")
   let count = 0
   for (const record of inflight.values()) {
-    if (record?.released !== true && String(record?.parentSessionID ?? "") === parent) count += 1
+    if (record?.released === true || record?.unknown === true) continue
+    if (String(record?.parentSessionID ?? "") === parent) count += 1
   }
   return count
 }
@@ -7105,18 +6839,214 @@ function inflightCount(sessionID) {
  * 是逐字段重建的，不受影响。
  */
 function locateRowPaths(locate) {
-  if (typeof locate !== "function") return { paths: [], id: "", name: "" }
+  if (typeof locate !== "function") return { paths: [], id: "", name: "", ordinal: 0, index: 0 }
   try {
-    const row = locate()?.located?.row
-    if (!row) return { paths: [], id: "", name: "" }
+    const memo = locate()
+    const row = memo?.located?.row
+    if (!row) return { paths: [], id: "", name: "", ordinal: 0, index: 0 }
+    const blocks = Array.isArray(memo?.plan?.blocks) ? memo.plan.blocks : []
+    const ordinal = memo?.block ? blocks.indexOf(memo.block) + 1 : 0
     return {
       paths: cellPaths(row["可改文件"]),
       id: todoRowId(row),
       name: String(row["片"] ?? "").replace(/[`*~]/g, "").replace(/\s+/g, " ").trim().slice(0, 40),
+      ordinal: ordinal > 0 ? ordinal : 0,
+      index: Number.isFinite(Number(memo?.located?.index)) ? Number(memo.located.index) : 0,
     }
   } catch {
-    return { paths: [], id: "", name: "" }
+    return { paths: [], id: "", name: "", ordinal: 0, index: 0 }
   }
+}
+
+/* --- 阶段 1：最小 Run/Task/Dispatch 模型（唯一状态来源）-----------------------------------------
+ * 权威来源固定为两处，不新增第三处：
+ *   · Task 意图 = 会话账本 `todo.md` 的表格行（唯一持久权威，Dispatch 绝不写回账本）；
+ *   · Dispatch 运行观测 = 进程内 `inflight` 记录（唯一内存权威）。
+ * 下面这组纯函数只做**投影**：把这两处读成一套带枚举的视图，供 `router_inflight` 与后续阶段复用。
+ * 投影不写任何东西，所以不存在第二份状态、也没有双写竞争。
+ * -------------------------------------------------------------------------------------------- */
+const TASK_STATES = Object.freeze(["pending", "blocked", "running", "succeeded", "failed", "cancelled", "superseded"])
+const DISPATCH_STATES = Object.freeze([
+  "requested",
+  "running",
+  "receipt_received",
+  "failed",
+  "cancel_requested",
+  "cancel_confirmed",
+  "unknown",
+])
+/** 尚未确认停止、也不等于成功的派发：Task 因它保持 running。 */
+const DISPATCH_ACTIVE_STATES = Object.freeze(["requested", "running", "receipt_received", "cancel_requested", "unknown"])
+
+/**
+ * Task 的稳定内部标识：`<blockOrdinal>:<sliceId>`；表格行没有片号时退回 `r<行序>`。
+ * blockOrdinal 是块在账本文件里的 1 起序号（多表时靠它把 Dispatch 绑到正确的那张表）。
+ */
+function taskKeyOf(blockOrdinal, sliceId, rowIndex) {
+  const ordinal = Number.isFinite(Number(blockOrdinal)) && Number(blockOrdinal) > 0 ? Number(blockOrdinal) : 0
+  const id = String(sliceId ?? "").replace(/[^0-9A-Za-z._-]/g, "")
+  const tail = id !== "" ? id : `r${Number.isFinite(Number(rowIndex)) ? Math.max(0, Number(rowIndex)) : 0}`
+  return `${ordinal || 1}:${tail}`
+}
+
+/**
+ * 一条 inflight 记录 -> 单一状态枚举。`released` 不是状态：它只表示并发名额已归还。
+ * 优先级按"越靠前越不能被后面的证据覆盖"排：确认取消 > 未确认/未知 > 已发取消 > 回执 > 在飞。
+ */
+function dispatchState(record) {
+  if (!record || typeof record !== "object") return "unknown"
+  if (record.cancelConfirmed === true) return "cancel_confirmed"
+  if (record.unknown === true || record.cancelNotConfirmed === true) return "unknown"
+  if (record.cancelRequested === true) return "cancel_requested"
+  const complete = record.completeState
+  if (complete === "failed" || complete === "failed(invalid-receipt)") return "failed"
+  // 宿主以 cancelled / aborted 终态结束这一轮：这是宿主侧回执，不是本插件的请求；归入 cancel_confirmed。
+  if (complete === "cancelled") return "cancel_confirmed"
+  if (typeof complete === "string" && complete !== "") return "receipt_received"
+  if (record.pending === true) return "requested"
+  if (String(record.childSessionID ?? "")) return "running"
+  if (record.released === true) return "unknown"
+  return "requested"
+}
+
+/**
+ * 一个 Task 的状态：账本行是唯一意图来源，Dispatch 是唯一观测来源。
+ * 行有完成标记 -> succeeded；否则只要还有未确认停止的派发就 running（含回执未验收、unknown）；
+ * 最近的派发失败 -> failed；依赖没全部成功 -> blocked；其余 pending。
+ * `options.blocked` 由调用方按依赖列算出（依赖语义仍归依赖门，不在这里重定义）。
+ */
+function deriveTaskState(row, options = {}) {
+  const dispatches = Array.isArray(options?.dispatches) ? options.dispatches : []
+  const header = options?.header ?? null
+  if (!row || typeof row !== "object") return "pending"
+  try {
+    if (todoRowDone(row, header)) return "succeeded"
+    const states = dispatches.map((item) => (typeof item === "string" ? item : dispatchState(item)))
+    if (states.some((state) => DISPATCH_ACTIVE_STATES.includes(state))) return "running"
+    if (states.includes("failed")) return "failed"
+    if (options?.blocked === true) return "blocked"
+    return "pending"
+  } catch {
+    return "pending"
+  }
+}
+
+/**
+ * 这一行声明的依赖里，还有哪些没标完成。只读账本行（完成语义仍由 `todoRowDone` 定义，依赖门不受
+ * 影响）；依赖解析不出 / 找不到对应行时按未完成算——Task 视图保守串行，绝不因此放行。
+ */
+function unfinishedDeps(row, plan) {
+  const deps = parseDeps(row?.["依赖"])
+  if (!Array.isArray(deps) || deps.length === 0) return []
+  const rows = Array.isArray(plan?.rows) ? plan.rows : []
+  const missing = []
+  for (const id of deps) {
+    const matches = rows.filter((candidate) => todoRowId(candidate) === String(id))
+    if (matches.length !== 1 || !todoRowDone(matches[0], plan?.header ?? null)) missing.push(String(id))
+  }
+  return missing
+}
+
+/**
+ * 唯一视图：Run 由父会话承担（不建实体），Task 来自账本行，Dispatch 来自 inflight 记录。
+ * 只读；读表失败也返回结构（tasks 为空 + run.state 说明），永不抛。
+ */
+function buildOrchestrationView(base, parentSessionID) {
+  const runId = String(parentSessionID ?? "")
+  const tasks = []
+  const dispatches = []
+  let plan = { ok: false, reason: "no-base", blocks: [] }
+  try {
+    plan = readTodoPlan(base, runId)
+  } catch {
+    plan = { ok: false, reason: "error", blocks: [] }
+  }
+  const records = []
+  if (inflight instanceof Map) {
+    for (const [key, record] of inflight) {
+      if (!record || String(record.parentSessionID ?? "") !== runId) continue
+      records.push({ key, record, state: dispatchState(record) })
+    }
+  }
+  const byTaskKey = new Map()
+  const mono = monoNow()
+  for (const item of records) {
+    const taskKey = String(item.record.taskKey ?? "")
+    dispatches.push({
+      key: item.key,
+      taskKey,
+      slice: String(item.record.slice ?? ""),
+      sliceId: String(item.record.sliceId ?? ""),
+      agent: String(item.record.agent ?? ""),
+      childSessionID: String(item.record.childSessionID ?? ""),
+      attempt: Number.isFinite(Number(item.record.attempt)) ? Number(item.record.attempt) : 1,
+      state: item.state,
+      superseded: item.record.superseded === true,
+      released: item.record.released === true,
+      unknown: item.record.unknown === true,
+      completeState: item.record.completeState ?? null,
+      // 投影给 `router_inflight` 的展示字段（只基于同一份记录，不另存）。
+      ageMs: inflightBudgetAgeMs(item.record, mono),
+      pending: item.record.pending === true,
+      lastReport: item.record.lastReport ?? null,
+      rowPaths: Array.isArray(item.record.rowPaths) ? item.record.rowPaths.slice() : [],
+    })
+    if (taskKey === "") continue
+    if (!byTaskKey.has(taskKey)) byTaskKey.set(taskKey, [])
+    byTaskKey.get(taskKey).push(dispatches[dispatches.length - 1])
+  }
+  if (Array.isArray(plan.blocks)) {
+    plan.blocks.forEach((block, blockIndex) => {
+      block.rows.forEach((row, rowIndex) => {
+        const taskKey = taskKeyOf(blockIndex + 1, todoRowId(row), rowIndex)
+        const own = byTaskKey.get(taskKey) ?? []
+        // 同一 Task 的多次尝试：被取代的旧代次不参与状态（迟到回执不许改写新尝试）。
+        const current = own.filter((item) => !item.superseded)
+        tasks.push({
+          taskKey,
+          blockOrdinal: blockIndex + 1,
+          rowIndex,
+          sliceId: todoRowId(row),
+          name: String(row["片"] ?? "").replace(/[`*~]/g, "").replace(/\s+/g, " ").trim(),
+          worker: String(row["worker"] ?? "").replace(/[`*~]/g, "").trim(),
+          batch: String(row["批次"] ?? "").trim(),
+          deps: parseDeps(row["依赖"]) ?? [],
+          dispatches: current.map((item) => item.key),
+          state: "pending",
+        })
+      })
+    })
+    for (const task of tasks) {
+      const own = byTaskKey.get(task.taskKey) ?? []
+      const current = own.filter((item) => !item.superseded)
+      const row = plan.blocks[task.blockOrdinal - 1]?.rows?.[task.rowIndex] ?? null
+      const blockedBy = unfinishedDeps(row, plan)
+      task.blockedBy = blockedBy
+      task.state = deriveTaskState(row, { header: plan.header, dispatches: current, blocked: blockedBy.length > 0 })
+    }
+  }
+  const taskStates = tasks.map((task) => task.state)
+  let runState = "planning"
+  if (taskStates.length > 0) {
+    if (taskStates.every((state) => state === "succeeded")) runState = "completed"
+    else if (taskStates.includes("failed")) runState = "partial"
+    else if (taskStates.some((state) => state === "running")) runState = "running"
+    else runState = "planning"
+  }
+  return {
+    run: { runId, state: runState, planOk: plan.ok === true, planPath: String(plan.path ?? ""), planReason: plan.reason ?? null },
+    tasks,
+    dispatches,
+  }
+}
+
+/** 一个 Task 的当前尝试号：`taskAttempts` 是进程内代次表（不落盘，与 inflight 同寿命）。 */
+function nextTaskAttempt(parentSessionID, taskKey) {
+  const key = `${parentSessionID}|${taskKey}`
+  const previous = taskAttempts.get(key)
+  const attempt = (Number(previous?.attempt) || 0) + 1
+  taskAttempts.set(key, { attempt, childSessionID: "" })
+  return attempt
 }
 
 /**
@@ -7143,9 +7073,13 @@ function trackInflight(event, locate, ctx) {
   const callId = dispatchIdentity(event)
   const now = Date.now()
   const mono = monoNow()
+  // 本片在这次派活里的稳定身份：`<blockOrdinal>:<sliceId>`（定位不到行的记录 taskKey 为空）。
+  const taskKey = located.ordinal > 0 && located.id !== "" ? taskKeyOf(located.ordinal, located.id, located.index) : ""
   const resumeSessionID = String(event?.input?.sessionID ?? event?.args?.sessionID ?? "").trim()
   if (resumeSessionID.startsWith("ses") && resumeSessionID !== parentSessionID) {
     const existing = inflight.get(resumeSessionID)
+    // 续派同一条子会话：同一个尝试，不涨代次（它本来就是那次派活的延续）。
+    const attempt = Number(existing?.attempt) > 0 ? Number(existing.attempt) : nextTaskAttempt(parentSessionID, taskKey || `child:${resumeSessionID}`)
     const refreshed = {
       childSessionID: resumeSessionID, parentSessionID, owner:ctx,
       agent: String(event?.input?.agent ?? event?.args?.agent ?? ""),
@@ -7153,10 +7087,23 @@ function trackInflight(event, locate, ctx) {
       id: callId, callId, budgetMin: budget.ok ? budget.minutes : null,
       progressPath: progressPathOf(prompt), notifiedStale: false, notifiedIdle: false, notifiedComplete: false, completeState: null, finalOutcome: null, pending: false,
       rowPaths: located.paths, sliceId: located.id, progressFile: null, lastReport: null, released: false, releasedMono: null,
+      taskKey: taskKey || String(existing?.taskKey ?? ""), attempt, unknown: false, superseded: false,
+      cancelRequested: false, cancelConfirmed: false,
     }
     if (existing) Object.assign(existing, refreshed)
     else inflight.set(resumeSessionID, refreshed)
     return
+  }
+  // 新尝试：同一 Task 的旧代次标 superseded（迟到 / 重复回执不许改写新 attempt）。
+  const attempt = nextTaskAttempt(parentSessionID, taskKey || `call:${callId}`)
+  if (taskKey !== "") {
+    for (const record of inflight.values()) {
+      if (!record || String(record.parentSessionID ?? "") !== parentSessionID) continue
+      if (String(record.taskKey ?? "") !== taskKey) continue
+      if (record.superseded === true) continue
+      record.superseded = true
+      log(`inflight attempt: parent=${parentSessionID} task=${taskKey} child=${record.childSessionID || record.id || "?"} -- superseded by attempt ${attempt}`)
+    }
   }
   // 同一条消息里指纹相同的两片会撞 id：撞了就加序号，各占一条记录。
   let key = `pending:${callId}`
@@ -7186,6 +7133,13 @@ function trackInflight(event, locate, ctx) {
     // 本片的可改文件与片号：撞文件门 A2 用（pending 也算"在飞"）。
     rowPaths: located.paths,
     sliceId: located.id,
+    // 阶段 1：唯一视图用的任务身份与代次；unknown 只由判死/取消未确认置位。
+    taskKey,
+    attempt,
+    unknown: false,
+    superseded: false,
+    cancelRequested: false,
+    cancelConfirmed: false,
   })
 }
 
@@ -7402,7 +7356,16 @@ function releaseInflightByChild(sessionID, background) {
   if (backgroundMentions(background, childSessionID)) return null
   // 子会话这一轮结束：这次派活的基线也一起丢（它不会再改那些文件）。
   dispatchBaselines.delete(childSessionID)
-  if (record.lastReport === "empty-reply") {
+  // unknown（过判死线未确认停止）的记录：迟到 idle 不当作停止证明，记录留着继续占冲突，
+  // 直到 unknown 窗口到期由巡检回收。
+  if (record.unknown === true) {
+    record.lateIdleAt = Date.now()
+    return null
+  }
+  // 空回执与失败回执都要留下证据：released 只归还并发名额与文件冲突（两者都跳过 released），
+  // 记录本身留到 released 窗口到期，Task 才能继续显示 failed / 空回执，不被下一次读取当成 pending。
+  const failedReceipt = record.completeState === "failed" || record.completeState === "failed(invalid-receipt)"
+  if (record.lastReport === "empty-reply" || failedReceipt) {
     record.released = true
     record.releasedMono = monoNow()
   } else {
@@ -7424,6 +7387,15 @@ function releaseInflightByConfirmedChild(sessionID) {
   dispatchBaselines.delete(childSessionID)
   const record = inflight.get(childSessionID)
   if (!record || record.pending === true || record.released === true) return false
+  // 已判 unknown 的记录拿到宿主明确的停止证据：这是唯一能把 unknown 升级为"确认停止"的路径。
+  // 留着当证据（不再占名额、也不再占文件冲突），不再直接删——删掉就等于把证据也丢了。
+  if (record.unknown === true) {
+    record.cancelConfirmed = true
+    record.unknown = false
+    record.released = true
+    record.releasedMono = monoNow()
+    return true
+  }
   inflight.delete(childSessionID)
   return true
 }
@@ -7460,6 +7432,8 @@ function notifyCompleteToParent(sessionID, payload, mono = monoNow()) {
   const child = String(sessionID ?? "").trim()
   const record = inflight.get(child)
   if (!record || record.pending === true || record.released === true || record.notifiedComplete === true || backgroundMentions(payload?.background, child)) return null
+  // 迟到 / 重复回执：被新尝试取代的旧代次不再接受任何回执（不写状态、不通知）。
+  if (record.superseded === true || record.unknown === true) return null
   record.notifiedComplete = true
   record.finalOutcome = idleAssistantShape(payload)
   record.completeState = classifyReceipt(payload, record.finalOutcome, record.lastReport === "empty-reply")
@@ -7688,7 +7662,7 @@ function sweepInflight(now = Date.now()) {
   const limit = staleMs()
   const notifyOn = String(process.env.ROUTER_KIT_T_STALE_NOTIFY ?? "").trim() !== "0"
   for (const [key, record] of inflight) {
-    if (record?.released === true || record?.notifiedComplete === true) continue
+    if (record?.released === true || record?.notifiedComplete === true || record?.unknown === true) continue
     // 提醒注入永远是发给**父会话**（router）：子会话自己不会去读进度文件续派。
     const sessionID = String(record?.parentSessionID ?? key)
     const age = inflightAgeMs(record, mono)
@@ -7923,6 +7897,9 @@ async function routerCancelSessions(input, context, ctx) {
         continue
       }
       try {
+        // 取消请求先落在记录上（不代表已停）：视图据此显示 cancel_requested。
+        const pendingRecord = inflight.get(sessionID)
+        if (pendingRecord && pendingRecord.pending !== true) pendingRecord.cancelRequested = true
         const result = unwrap(await ctx.session.interrupt({ sessionID, resume: false }))
       if (typeof result?.interrupted !== 'boolean') throw Error('停止尚未确认')
       if (result?.interrupted === true) {
@@ -7941,6 +7918,12 @@ async function routerCancelSessions(input, context, ctx) {
       } catch (error) {
         const reason = cancelErrorMessage(error)
         safeLog(`router_cancel interrupt failed session=${sessionID}: ${reason}`)
+        // 中断失败/未确认：记录保持，并标成"未确认停止"（unknown），不许当作已停。
+        const failedRecord = inflight.get(sessionID)
+        if (failedRecord && failedRecord.pending !== true && failedRecord.released !== true) {
+          failedRecord.cancelRequested = true
+          failedRecord.cancelNotConfirmed = true
+        }
         // An interrupt that threw leaves the session in an unknown state: count it as still running.
         running += 1
       }
@@ -7955,7 +7938,7 @@ async function routerCancelSessions(input, context, ctx) {
 }
 
 /** Read-only: this session's in-flight records, pending placeholders included. */
-function routerInflightListing(context) {
+function routerInflightListing(context, ctx) {
   const parentID = String(context?.sessionID ?? "")
   if (!parentID) {
     return { content: JSON.stringify({ count: 0, inflight: [], refusedReason: "cannot identify the calling session" }) }
@@ -7963,18 +7946,54 @@ function routerInflightListing(context) {
   pruneInflight()
   const mono = monoNow()
   const rows = []
-  for (const record of inflight.values()) {
-    if (String(record?.parentSessionID ?? "") !== parentID) continue
-    rows.push({
-      parentSessionID: parentID,
-      childSessionID: String(record?.childSessionID ?? ""),
-      agent: String(record?.agent ?? ""),
-      slice: String(record?.slice ?? ""),
-      ageMs: inflightBudgetAgeMs(record, mono),
-      pending: record?.pending === true,
-      released: record?.released === true,
-      lastReport: record?.lastReport ?? null,
-    })
+  // 只读投影：数据一律来自 `orchestrationView`（账本行 + inflight 记录），不另存一份状态。
+  let view = null
+  try {
+    view = buildOrchestrationView(gateBase(ctx, { sessionID: parentID }), parentID)
+  } catch (error) {
+    log(`router_inflight: view failed (${message(error)}) -- falling back to raw records`)
+  }
+  if (view) {
+    for (const item of view.dispatches) {
+      const record = inflight.get(item.key)
+      rows.push({
+        parentSessionID: parentID,
+        childSessionID: item.childSessionID,
+        agent: item.agent,
+        slice: item.slice,
+        ageMs: inflightBudgetAgeMs(record, mono),
+        pending: item.pending === true,
+        released: item.released === true,
+        lastReport: item.lastReport ?? null,
+        // 阶段 1 只增字段：taskKey / state / attempt / unknown / superseded / completeState。
+        taskKey: item.taskKey,
+        state: item.state,
+        attempt: item.attempt,
+        unknown: item.unknown === true,
+        superseded: item.superseded === true,
+        completeState: item.completeState ?? null,
+      })
+    }
+  } else {
+    for (const record of inflight.values()) {
+      if (String(record?.parentSessionID ?? "") !== parentID) continue
+      rows.push({
+        parentSessionID: parentID,
+        childSessionID: String(record?.childSessionID ?? ""),
+        agent: String(record?.agent ?? ""),
+        slice: String(record?.slice ?? ""),
+        ageMs: inflightBudgetAgeMs(record, mono),
+        pending: record?.pending === true,
+        released: record?.released === true,
+        lastReport: record?.lastReport ?? null,
+        taskKey: String(record?.taskKey ?? ""),
+        state: dispatchState(record),
+        attempt: Number.isFinite(Number(record?.attempt)) ? Number(record.attempt) : 1,
+        unknown: record?.unknown === true,
+        superseded: record?.superseded === true,
+        completeState: record?.completeState ?? null,
+      })
+    }
   }
   rows.sort((a, b) => b.ageMs - a.ageMs)
   return { content: JSON.stringify({ count: rows.length, inflight: rows }) }
@@ -8011,7 +8030,7 @@ async function registerCancelTools(ctx) {
         description:
           "Read-only: list this session's in-flight subagent dispatches, one row per record with parentSessionID, childSessionID (empty while pending), agent, slice, ageMs and pending. Pending means the host has not reported the child session id yet; such a row still holds one parallel slot. Use it before dispatching more work or when a slice seems stuck.",
         input: { type: "object", properties: {}, additionalProperties: false },
-        execute: (_input, context) => routerInflightListing(context),
+        execute: (_input, context) => routerInflightListing(context, ctx),
       })
     })
     // 注册成功的行不写：日志上限那条用例按字节算轮转，多一行就会把它的余量吃光。
@@ -8129,7 +8148,7 @@ const OTHER_SESSION_LEDGER_REJECTION = "那是别的会话的账本，只写 .ro
  */
 function ledgerScopeVerdict(base, sessionID, candidates) {
   const id = ledgerId(sessionID)
-  if (id === "" || String(base ?? "") === "") return null
+  if (String(base ?? "") === "") return null
   const routerDir = `${ledgerBasePath(base)}/.router`
   const canon = (p) => canonicalPath(realpathLoose(p, base) ?? normalizePath(p))
   const legacyTargets = new Set([canon(`${routerDir}/todo.md`), canon(`${routerDir}/plan.md`)])
@@ -8138,8 +8157,9 @@ function ledgerScopeVerdict(base, sessionID, candidates) {
   for (const candidate of candidates) {
     const key = canonicalPath(realpathLoose(candidate, base) ?? normalizePath(candidate))
     if (legacyTargets.has(key)) {
-      return { rejection: legacyLedgerRejection(id), path: candidate, resolved: key, reason: "legacy-ledger" }
+      return { rejection: id ? legacyLedgerRejection(id) : `缺少会话身份，拒绝写根账本 ${candidate}；请提供明确的 sessionID 和会话账本目标。`, path: candidate, resolved: key, reason: "legacy-ledger" }
     }
+    if (!id && isUnder(key, sessionsRoot)) return { rejection: `缺少会话身份，拒绝写会话账本 ${candidate}。`, path: candidate, resolved: key, reason: "no-session" }
     if (isUnder(key, sessionsRoot) && !isUnder(key, ownDir)) {
       return { rejection: OTHER_SESSION_LEDGER_REJECTION, path: candidate, resolved: key, reason: "other-session" }
     }
@@ -8203,6 +8223,7 @@ const WORKER_ROOT_LEDGER_REJECTION = (shown, resolved) =>
 
 /** 会话的 parentID（`prompt` 钩子预热时顺手记下）：门的 handler 必须同步，只能靠这份缓存。 */
 const sessionParentCache = new Map()
+const confirmedRootRouters = new Set()
 
 function rememberSessionParent(sessionID, parentID) {
   const id = String(sessionID ?? "").trim()
@@ -8215,7 +8236,7 @@ function rememberSessionParent(sessionID, parentID) {
 function workerLedgerVerdict(ctx, event) {
   if (String(process.env.ROUTER_KIT_T_GATE ?? "").trim() === "0") return null
   const tool = String(event?.tool ?? "")
-  if (tool !== "write" && tool !== "edit") return null
+  if (!EDIT_TOOLS.has(tool) && tool !== "apply_patch") return null
   const base = gateBase(ctx, event)
   if (String(base ?? "") === "") return null
   const routerDir = `${ledgerBasePath(base)}/.router`
@@ -8408,7 +8429,7 @@ function ledgerWriteContent(input) {
 function ledgerGuardVerdict(base, tool, event) {
   if (String(process.env.ROUTER_KIT_T_LEDGER_GUARD ?? "").trim() === "0") return null
   const input = event?.input ?? {}
-  if (tool === "patch") {
+  if (tool === "patch" || tool === "apply_patch") {
     const text = typeof input.patchText === "string" ? input.patchText : ""
     if (text === "") return null
     const roots = ledgerRoots(base)
@@ -8728,8 +8749,8 @@ function dispatchGateChain(event, base, locate, opts = {}) {
   const emptyReject = emptyReplyVerdict(event, locateSlice)
   if (emptyReject) return emptyReject
   const decision = (
-    gateDecision("orch", "no-row", orchestrationVerdict(event, base), opts.observed) ??
-    gateDecision("plan", "no-advisor-row", planGateVerdict(event, base), opts.observed) ??
+    gateDecision("orch", "no-row", orchestrationVerdict(event, base, locateSlice), opts.observed) ??
+    gateDecision("plan", "no-advisor-row", planGateVerdict(event, base, locateSlice), opts.observed) ??
     gateDecision("prompt", "missing-paths", promptGateVerdict(event), opts.observed) ??
     gateDecision("budget", "over-slice", budgetGateVerdict(event), opts.observed) ??
     gateDecision("file-clash", "inflight-overlap", fileClashVerdict(event, locateSlice, base), opts.observed) ??
@@ -8895,6 +8916,22 @@ function routerExecMode() {
 function routerGateChain(tool, event, base, locate, allowed = false) {
   if (tool === "subagent") return dispatchVerdict(event, base, locate)
   const execMode = routerExecMode()
+  if ((EDIT_TOOLS.has(tool) || tool === "apply_patch") && String(base ?? "") !== "") {
+    const rawID = String(event?.sessionID ?? "").trim()
+    const id = ledgerId(rawID)
+    const candidates = mutationPaths(event)
+    const routerDir = `${ledgerBasePath(base)}/.router`
+    const ledgerRoot = canonicalPath(realpathLoose(routerDir, base) ?? routerDir)
+    const touchesLedger = candidates.some((p) => isUnder(canonicalPath(realpathLoose(p, base) ?? normalizePath(p)), ledgerRoot))
+    if (touchesLedger && rawID && (id !== rawID || id === "." || id === "..")) {
+      return `会话身份不安全，拒绝写账本：${rawID}；请使用明确的会话账本目标。`
+    }
+    if (confirmedRootRouters.has(rawID) && !sessionParentCache.has(rawID)) redirectLegacyLedgerPath(tool, event, base)
+    const scoped = ledgerScopeVerdict(base, rawID, mutationPaths(event))
+    if (scoped) return scoped.rejection
+    const guarded = touchesLedger ? ledgerGuardVerdict(base, tool, event) : null
+    if (guarded) return guarded
+  }
   if (execMode !== "op" && execMode !== "tier") return null
   if (execMode !== "tier" && tool === "shell") {
     return routerExecVerdict(tool, event, base)
@@ -8925,22 +8962,6 @@ function routerGateChain(tool, event, base, locate, allowed = false) {
       )
       return `router 无落盘权限：只能写 .router/**（自己的账本和留痕）。要改 ${outside.path}（解析为 ${outside.resolved}）或其它文件，派 rt-builder；只读定位派 rt-scout。`
     }
-    // 根账本的重定向先做：改完 event.input，下面的作用域检查看到的就是会话账本路径，
-    // 于是这条链自然放行（prompt 里的口令是"写 .router/todo.md"，答案唯一，不必再让人重发）。
-    redirectLegacyLedgerPath(tool, event, base)
-    const scoped = ledgerScopeVerdict(base, event?.sessionID, mutationPaths(event))
-    if (scoped) {
-      log(
-        `router gate: ledger is per-session -- ${scoped.path} -> ${scoped.resolved} reason=${scoped.reason} ` +
-          `plan=${planPath(base, event?.sessionID)}`,
-      )
-      return scoped.rejection
-    }
-    const guarded = ledgerGuardVerdict(base, tool, event)
-    if (guarded) {
-      log(`router gate: destructive ledger write refused -- tool=${tool} session=${String(event?.sessionID ?? "")}`)
-      return guarded
-    }
     return null
   }
   if (tool === "shell") {
@@ -8966,18 +8987,14 @@ export function __resetForTest() {
   lastCleanupAt = 0
   probeCache.clear()
   probeInflight.clear()
-  deadModels.clear()
-  refFailures.clear()
   agentBoundRefs.clear()
   repairCounts.clear()
   repairRunning.clear()
-  woundedRoles.clear()
-  pendingRoles.clear()
-  roleOutcomes.clear()
+  agentSelectionByContext = new WeakMap()
+  modelNoticesByContext = new WeakMap()
   for (const ctx of pendingRetries.keys()) cancelPendingRetry(ctx)
-  lastHealAt = 0
-  healInflight = false
   inflight.clear()
+  taskAttempts.clear()
   dispatchBaselines.clear()
   stateCache = { stamp: "", rows: null }
   stateParseCount = 0
@@ -8990,6 +9007,7 @@ export function __resetForTest() {
   sessionCtx = null
   sessionDirCache.clear()
   sessionParentCache.clear()
+  confirmedRootRouters.clear()
   selfPlanIdentity.generation += 1
   selfPlanIdentity.pending = ""
   selfPlanIdentity.sessionID = ""
@@ -9133,6 +9151,21 @@ export function __setStaleNotifierForTest(fn) {
   staleNotifier = typeof fn === "function" ? fn : null
 }
 
+/* --- Test-only：阶段 1 模型纯函数与唯一视图 --------------------------------------------------- */
+export const __taskKeyForTest = taskKeyOf
+export const __dispatchStateForTest = dispatchState
+export const __deriveTaskStateForTest = deriveTaskState
+
+/** 唯一视图：与 `router_inflight` 读的是同一份（账本行 + inflight 记录）。 */
+export function __orchestrationViewForTest(base, sessionID) {
+  return buildOrchestrationView(base, sessionID)
+}
+
+/** Test-only: 当前代次表里的尝试号（验 attempt 自增与代次不串台）。 */
+export function __taskAttemptForTest(sessionID, taskKey) {
+  return taskAttempts.get(`${String(sessionID ?? "")}|${String(taskKey ?? "")}`)?.attempt ?? 0
+}
+
 /** Test-only: 等所有已发出的 idle 结束通知落地（不看计时器，避免 flaky）。 */
 export async function __settleIdleNotifyForTest() {
   while (idleNotifyPending.size) await Promise.allSettled([...idleNotifyPending])
@@ -9271,6 +9304,7 @@ function proxyWriteHook(ctx, event) {
     // 作用域**不是** ledgerRoots（那是 `<base>/.router`，包含所有会话的账本）——别人的账本落下去会被
     // 门的 `ledgerScopeVerdict` 拒，所以这里只认本会话自己的目录 `<base>/.router/sessions/<id>`。
     const id = ledgerId(sessionID)
+    if (id !== sessionID.trim() || id === "." || id === "..") return
     const sessionLedger = id === "" ? null : realpathLoose(`${ledgerBasePath(base)}/.router/sessions/${id}`, base)
     const ownLedger = Boolean(sessionLedger) && isUnder(resolved, sessionLedger)
     const insideLedger = ledgerRoots(base).some((root) => isUnder(resolved, root))
@@ -9545,7 +9579,7 @@ async function registerRouterGate(ctx) {
         if (tool === "subagent") trackInflight(event, null, ctx)
         return
       }
-      if (tool !== "subagent" && !["op", "tier"].includes(routerExecMode())) return
+      if (tool !== "subagent" && !EDIT_TOOLS.has(tool) && tool !== "apply_patch" && !["op", "tier"].includes(routerExecMode())) return
       let rejection = null
       let locate = null
       try {
@@ -9668,15 +9702,18 @@ function subagentWrapDefinition(original, ctx) {
       const refresh = async () => {
         const revision = roleConfigRevision
         try {
-          const stored = await withTimeout(Promise.resolve().then(() => ctx.storage.get('models.v1')), 200, 'dispatch models storage')
+          const stored = migrateRoleConfig(await withTimeout(Promise.resolve().then(() => ctx.storage.get('models.v1')), 200, 'dispatch models storage'))
           if (revision !== roleConfigRevision || !stored?.roles || typeof stored.roles !== 'object') return
-          const signature = value => JSON.stringify([value?.roles ?? {}, value?.commonFallback ?? ''])
+          const signature = value => JSON.stringify(value?.roles ?? {})
           const storedSignature = signature(stored)
-          if (storedSignature === signature(roleConfig) && agentBindingTransforms.get(ctx)?.confirmedSignature === storedSignature) return
+          if (storedSignature === signature(roleConfig) && agentBindingTransforms.get(ctx)?.confirmedSignature === storedSignature) {
+            observeModelSelection(ctx, String(callCtx?.sessionID ?? ''), input.agent)
+            return
+          }
           const previous = roleConfig
           if (storedSignature !== signature(roleConfig)) installRoleConfig(stored)
           const installedRevision = roleConfigRevision
-          const result = await bindAgentModels(ctx, 'dispatch refresh')
+          const result = await bindAgentModels(ctx, 'dispatch refresh', null, String(callCtx?.sessionID ?? ''), input.agent)
           if (result === undefined && roleConfigRevision === installedRevision && previous !== roleConfig) installRoleConfig(previous)
           else if (result?.length === 0 && roleConfigRevision === installedRevision) {
             const binding = agentBindingTransforms.get(ctx)
@@ -10370,19 +10407,10 @@ const INSPECT_ROLE_ROWS = [
 const INHERIT_FOLLOW = "跟随主对话"
 const MODELS_MISSING = "角色表为空"
 const JUDGE_EMPTY = "暂无判官记录"
-/**
- * roles 的一格 -> 表格文本：空 / inherit 是「跟随主对话」，数组按 `a → b` 串起来；链尾的
- * inherit 不单列（它只是"走到头了"），整条链都没填才回落到「跟随主对话」。
- */
+/** roles 的一格：只显示主模型，空 / inherit 显示「跟随主对话」。 */
 export function modelMapCell(value) {
-  const rungs = Array.isArray(value) ? value : [value]
-  const shown = rungs.map((item) => {
-    const text = typeof item === "string" ? item.trim() : ""
-    return INHERIT_VALUES.has(text.toLowerCase()) ? INHERIT_FOLLOW : text
-  })
-  while (shown.length > 1 && shown[shown.length - 1] === INHERIT_FOLLOW) shown.pop()
-  const joined = shown.filter((item, index) => item !== "" || index === 0).join(" → ")
-  return joined === "" || shown.every((item) => item === INHERIT_FOLLOW) ? INHERIT_FOLLOW : joined
+  const primary = rolePrimary(value)
+  return INHERIT_VALUES.has(primary.toLowerCase()) ? INHERIT_FOLLOW : primary
 }
 
 /** models.v1 的 roles 原值表；没载入过返回 null（表里写「角色表为空」）。 */
@@ -10391,18 +10419,17 @@ function readModelsRoles() {
 }
 
 /** `/modelmap` 的正文：标题 + 表头 + 固定 5 行。纯函数，不写文件、不发网络请求。 */
-export function modelMapText() {
+export function modelMapText(ctx = sessionCtx) {
   const roles = readModelsRoles()
   const rows = INSPECT_ROLE_ROWS.map(([role, duty]) => {
     const cell = roles === null ? MODELS_MISSING : modelMapCell(roles[role])
     const fixed = roleConfig.workerVariants?.[role]
     const variant = role === 'router' ? '不适用' : (typeof fixed === 'string' && fixed.trim()) || '自动'
-    return `| ${role}（${duty}） | ${cell} | ${roleBinding(role)} | ${variant} |`
+    return `| ${role}（${duty}） | ${cell} | ${roleBinding(ctx, role)} | ${variant} |`
   })
   return [
     "模型映射（storage:models.v1）",
-    `共用兜底：${roleConfig.commonFallback || '未设置'}（只补单主模型）`,
-    "| 角色 | 配置链 | 插件绑定状态 | 推理档位 |",
+    "| 角色 | 主模型 | 插件绑定状态 | 推理档位 |",
     "| --- | --- | --- | --- |",
     ...rows,
   ].join("\n")
@@ -10556,7 +10583,7 @@ async function registerInspectCommands(ctx) {
     return
   }
   const specs = [
-    ["modelmap", "查看模型映射（角色 → 模型），只读", modelMapText],
+    ["modelmap", "查看模型映射（角色 → 模型），只读", () => modelMapText(ctx)],
     ["judge", "查今天的判档记录（最后 50 行统计 + 最近 5 条），只读", judgeSummaryText],
   ]
   try {
@@ -10864,15 +10891,16 @@ const __pluginDefinition = {
 
       getModelMap: async () => {
         await settleWithin(startupBinding.refresh(), 5000)
-        return __readModelMap()
+        return __readModelMap(ctx)
       },
 
-      updateModelMap: ({ roles, commonFallback, workerVariants }) => commitConfig(async () => {
-        await __writeModelMap(ctx, roles, commonFallback, workerVariants)
-        if (Object.keys(roles ?? {}).length || commonFallback !== undefined) await bindAgentModels(ctx, 'rpc')
+      updateModelMap: ({ roles, workerVariants, ...unknown }) => commitConfig(async () => {
+        if (Object.keys(unknown).length) throw Error('模型映射只接受 roles 和 workerVariants')
+        await __writeModelMap(ctx, roles, workerVariants)
+        if (Object.keys(roles ?? {}).length) await bindAgentModels(ctx, 'rpc')
         await notifyRolesChanged()
         try { recordDiagnostic({ level: "info", event: "model-map", message: "worker 模型映射已更新" }) } catch {}
-        return __readModelMap()
+        return __readModelMap(ctx)
       }),
 
       listModels: async ({ query } = {}) => {
@@ -11008,8 +11036,7 @@ const __pluginDefinition = {
     await registerRestartCommand(ctx)
     await registerInspectCommands(ctx)
     await registerToolResultTruncation(ctx)
-    // Agent model demotion is registered here too, so its failure path is available.
-    await registerAgentDemotion(ctx)
+    await registerAgentRetry(ctx)
     // Same slot, same reason: a cut-off worker is resumed whatever the routing mode is -- dispatch
     // happens here too, and a detached loop that nobody notices costs nothing.
     await registerRepairLoop(ctx, async () => {
@@ -11022,20 +11049,15 @@ const __pluginDefinition = {
     // not do. Do not add them back -- both names belong to the plugin now.
     /* ---- 1. capture the new turn's text and image state ---------------------------------- */
     await ctx.session.hook("prompt", async (event) => {
-      if (!agentBindingRetried.has(ctx)) {
+      const sessionID = String(event?.sessionID ?? "")
+      if (sessionID && !agentBindingRetried.has(ctx)) {
         agentBindingRetried.add(ctx)
         // A first turn also retries when the registry took too long to initialize.
-        void bindAgentModels(ctx, "first prompt").then(notifyRolesChanged).catch((error) =>
+        void bindAgentModels(ctx, "first prompt", null, sessionID).then(notifyRolesChanged).catch((error) =>
           log(`agent models: first-prompt binding failed (${message(error)})`),
         )
-      } else {
-        // From the second prompt on, this is the only recurring moment an entirely
-        // refused role can be re-checked without a restart. Wound scan is a few Map walks; the
-        // rebind is detached and throttled to one per 10 minutes. A healthy process logs nothing.
-        maybeHealAgentModels(ctx)
-      }
+      } else observeModelSelection(ctx, sessionID)
       try {
-        const sessionID = String(event?.sessionID ?? "")
         // 每次 prompt（含切换会话）先同步作废自主规划身份；只有本次异步核验完成才可能重新授权。
         const selfPlanGeneration = beginSelfPlanPrompt(sessionID)
         if (!sessionID) return
@@ -11059,6 +11081,9 @@ const __pluginDefinition = {
               )
               // parentID 一并记下：worker 写根账本的门要同步判定，只能靠这份预热缓存。
               rememberSessionParent(sessionID, info?.parentID)
+              confirmedRootRouters.delete(sessionID)
+              const infoID = info?.sessionID ?? info?.id
+              if (info && (infoID === undefined || String(infoID) === sessionID) && info.agent === ROUTER_GATE_AGENT && !info.parentID) confirmedRootRouters.add(sessionID)
               confirmSelfPlanIdentity(sessionID, info, selfPlanGeneration)
             })
             .catch((error) => log(`session dir prewarm failed (${message(error)})`))

@@ -1,5 +1,20 @@
 // 配置存储：ctx.storage 是唯一真相源 —— settings.v1 存判官配置，models.v1 存角色表。
 
+export function rolePrimary(value) {
+  const first = Array.isArray(value) ? value[0] : value
+  return typeof first === "string" ? first.trim() : ""
+}
+
+/** 保留未知字段，旧数组只读第一项；返回原对象表示无需再次写盘。 */
+export function migrateRoleConfig(config) {
+  if (!config || typeof config !== "object") return config
+  const { ["common" + "Fallback"]: retired, ...current } = config
+  if (Object.hasOwn(config, "common" + "Fallback") || Object.values(config.roles ?? {}).some(value => value !== rolePrimary(value))) {
+    return { ...current, roles: Object.fromEntries(Object.entries(config.roles ?? {}).map(([role, value]) => [role, rolePrimary(value)])) }
+  }
+  return config
+}
+
 /**
  * 角色表：只读 models.v1。storage 里没有就返回 null，调用方按空表处理（每个角色跟随会话模型）。
  */
@@ -14,7 +29,15 @@ export async function initRoleMapFromStorage(ctx, deps) {
     const existing = await store.get("models.v1")
     if (existing?.roles && typeof existing.roles === "object") {
       log(`[roles] source=storage count=${Object.keys(existing.roles).length}`)
-      return existing
+      const migrated = migrateRoleConfig(existing)
+      if (migrated !== existing && typeof store.set === "function") {
+        try {
+          await store.set("models.v1", migrated)
+        } catch (error) {
+          warnOnce("roles-migrate", `角色表迁移写入失败，本轮仍只使用主模型：${error?.message ?? error}`)
+        }
+      }
+      return migrated
     }
     log("[roles] source=default（storage 为空，角色表为空）")
     return null

@@ -37,15 +37,40 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   const button = (view, text, fn) => ui.button({ text, onPress: view.Handler(fn) })
   const text = (value) => ui.text(String(value ?? ""), { wrap: true })
-  const edit = async (title, value) => dialog.PromptAsync({ title, initial: String(value ?? "") })
-  const numeric = (view, label, key) => button(view, `${label}：${state.settings[key] ?? "自动"}`, async () => {
-    const value = await edit(label, state.settings[key] ?? "")
-    if (value === null) return
-    const n = Number(value)
-    if (!value.trim() && key === "maxParallel") return save({ [key]: null })
-    if (!value.trim() || !Number.isFinite(n) || n < 0) return fail(Error("请输入非负数字"))
-    await save({ [key]: n })
-  })
+  const runtimeModels = () => state.models.filter((m) => m.source === "runtime")
+  const modelLabel = (m) => `${m.name || m.id} · ${m.providerName || m.providerID || m.id}`
+  const pickModel = async (title, current, noneLabel) => {
+    const runtime = runtimeModels()
+    const options = [{ value: "__none__", label: noneLabel }, ...runtime.map((m) => ({
+      value: m.id,
+      label: modelLabel(m),
+    }))]
+    if (current && !runtime.some((m) => m.id === current)) {
+      options.splice(1, 0, { value: current, label: `${current}（未确认）` })
+    }
+    const chosen = await dialog.SelectAsync({ title, value: current || "__none__", placeholder: "搜索模型", options })
+    return chosen == null ? undefined : chosen === "__none__" ? "" : chosen
+  }
+  const roleNames = { router: "主对话", "rt-advisor": "顾问", "rt-scout": "侦察", "rt-builder": "执行", "rt-verifier": "验收" }
+  const variantModel = (id) => {
+    const ref = state.map.bindingRefs?.[id]
+    if (!ref?.providerID || !ref?.id) return undefined
+    return runtimeModels().find((m) => m.providerID === ref.providerID && m.id === `${ref.providerID}/${ref.id}`)
+  }
+  const pickVariant = async (id) => {
+    const current = state.map.workerVariants?.[id] || ""
+    const names = variantModel(id)?.variants || []
+    if (!names.length) {
+      toast.Error("推理档位不可用", "当前模型清单没有返回可用档位，请先刷新模型清单。")
+      return
+    }
+    const options = [{ value: "auto", label: "自动（清除固定档位）" }, ...names.map((name) => ({ value: `variant:${name}`, label: name }))]
+    if (current && !names.includes(current)) options.push({ value: `variant:${current}`, label: `${current}（未确认）` })
+    const chosen = await dialog.SelectAsync({ title: `${id} · 推理档位`, value: current ? `variant:${current}` : "auto", options })
+    if (chosen == null) return
+    if (chosen === "auto") return saveMap({ workerVariants: { [id]: "" } })
+    if (typeof chosen === "string" && chosen.startsWith("variant:")) return saveMap({ workerVariants: { [id]: chosen.slice(8) } })
+  }
   const refreshSession = async (id, directory) => {
     if (!id) return
     const key = `${directory || ""}\n${id}`, seq = ++request
@@ -106,42 +131,26 @@ module.exports = plugin.defineWindow((ctx) => {
             try { const result = await rpc("listModels"); state.models = result.models || []; state.modelWarnings = result.warnings || []; fire() } catch (e) { fail(e) }
           })),
           row("judge-model", "判官模型", `Default 时自动判断。手动选档会跳过判官。当前：${s.model || "跟随主对话"}`, small(s.model || "跟随主对话", async () => {
-          const value = await edit("判官模型 ID（留空跟随主对话）", s.model)
-          if (value != null) await save({ model: value })
+          const value = await pickModel("判官模型", s.model, "跟随主对话")
+          if (value !== undefined) await save({ model: value })
         })),
           row("judge-test", "判官连接测试", state.test || "尚未测试。显式点击会发送一次真实请求，可能产生费用。", small("测试连接", async () => {
           try { const r = await rpc("testJudge", { model: "" }); state.test = r.ok ? `成功：${r.model} · ${r.ms} ms` : `失败：${r.reason}`; fire() } catch (e) { fail(e) }
         })),
         ]))
         const roles = []
-        const roleNames = { router: "主对话", "rt-advisor": "顾问", "rt-scout": "侦察", "rt-builder": "执行", "rt-verifier": "验收" }
         for (const id of new Set([...Object.keys(roleNames), ...Object.keys(state.map.roles || {})])) {
-          const role = state.map.roles?.[id] || {}
-          const controls = [small(role.primary || "跟随主对话", async () => {
-            const value = await edit(`${id} 主模型`, role.primary)
-            if (value != null) await saveMap({ roles: { [id]: { primary: value } } })
-          }), small(`回退：${state.map.modes?.[id] || "common"}`, async () => {
-            const mode = await dialog.SelectAsync({ title: `${id} 回退方式`, value: state.map.modes?.[id] || "common", options: [{ value: "common", label: "共用兜底" }, { value: "off", label: "跟随会话" }, { value: "custom", label: "自定义回退链" }] })
-            if (mode === null) return
-            let tail = mode === "off" ? ["inherit"] : []
-            if (mode === "custom") {
-              const value = await edit("回退模型 ID，以逗号分隔", (state.map.chains?.[id] || []).slice(1).join(", "))
-              if (value === null) return
-              tail = value.split(/[,，]/).map((v) => v.trim()).filter(Boolean)
-              if (tail.some((v) => v !== "inherit" && !/^[^/\s]+\/\S+$/.test(v))) return fail(Error("回退链格式不正确"))
-            }
-            await saveMap({ roles: { [id]: { tail } } })
+          const savedPrimary = state.map.roles?.[id]?.primary || ""
+          const primary = savedPrimary.toLowerCase() === "inherit" ? "" : savedPrimary
+          const controls = [small(primary || "跟随主对话", async () => {
+            const value = await pickModel(`${roleNames[id] || id} · 主模型`, primary, "跟随主对话")
+            if (value !== undefined) await saveMap({ roles: { [id]: { primary: value } } })
           })]
           if (id !== "router") controls.push(small(`档位：${state.map.workerVariants?.[id] || "自动"}`, async () => {
-            const value = await edit(`${id} 固定档位（留空自动）`, state.map.workerVariants?.[id])
-            if (value !== null) await saveMap({ workerVariants: { [id]: value } })
+            await pickVariant(id)
           }))
-          roles.push(row(`role-${id}`, `${roleNames[id] || id} · ${id}`, `配置链：${state.map.chains?.[id]?.map((x) => x === "inherit" ? "跟随会话（停止回退）" : x).join(" → ") || "跟随会话"}\n运行时：${state.map.bindings?.[id] || "跟随会话"}`, ui.row({ gap: 6 }, controls)))
+          roles.push(row(`role-${id}`, `${roleNames[id] || id} · ${id}`, `主模型：${primary || "跟随主对话"}\n运行时：${state.map.bindings?.[id] || "待确认绑定"}`, ui.row({ gap: 6 }, controls)))
         }
-        roles.push(row("fallback", "共用兜底", state.map.commonFallback || "未设置", small(state.map.commonFallback || "设置", async () => {
-          const value = await edit("共用兜底模型", state.map.commonFallback)
-          if (value !== null) await saveMap({ commonFallback: value })
-        })))
         roles.push(row("parallel", "并行 worker 数", "同时运行的 worker 上限。", select("maxParallel", [["default", "默认"], [0, "不限"], ...[1, 2, 4, 6, 8].map((n) => [n, String(n)])], (v) => v === "default" ? null : Number(v))))
         roles.push(row("budget", "单任务时间预算", "单片声明上限；到期回收不代表任务已经停止。", select("upstreamMinutes", [0, 5, 10, 20, 40, 60, 120, 240].map((n) => [n, n ? `${n} 分钟` : "不限"]), Number)))
         nodes.push(section("任务编排", roles))
@@ -171,9 +180,13 @@ module.exports = plugin.defineWindow((ctx) => {
   ctx.AddDialog({ id: "session", title: "Router · 当前会话", size: "normal", render: (view, props) => {
     const { sessionId, directory } = props.data || {}
     return view.Memo("router-session", `${sessionId}:${changed.Version()}`, () => {
-      const decision = session?.decision
+      const current = `${directory || ""}\n${sessionId || ""}` === sessionKey ? session : null
+      const decision = current?.decision
       const nodes = [text(decision ? `本轮：${SOURCE_LABEL[decision.source] || decision.source} · ${decision.tier}${Number.isFinite(decision.ms) ? ` · ${(decision.ms / 1000).toFixed(1)} 秒` : ""}` : "本轮尚未返回判定")]
-      const active = (session?.tasks || []).filter((t) => ACTIVE.has(t.state)).slice(0, 5)
+      for (const notice of current?.notices || []) {
+        if (notice.text?.startsWith("主模型不可用：")) nodes.push(text(notice.text))
+      }
+      const active = (current?.tasks || []).filter((t) => ACTIVE.has(t.state)).slice(0, 5)
       for (const task of active) {
         const children = [text(`${task.label || task.agent} · ${task.state}`)]
         if (task.childID) children.push(ui.button({ text: "停止", size: "small", variant: "ghost", onPress: view.Handler(async () => {
@@ -182,8 +195,8 @@ module.exports = plugin.defineWindow((ctx) => {
         }) }))
         nodes.push(ui.row({ gap: 8, w: "full" }, children))
       }
-      for (const issue of (session?.issues || []).slice(0, 2)) nodes.push(text(issue.title || "提醒"))
-      nodes.push(ui.text(`账本：${session?.ledger || "暂无"}`, { size: 12, color: "text-weak", truncate: true }))
+      for (const issue of (current?.issues || []).slice(0, 2)) nodes.push(text(issue.title || "提醒"))
+      nodes.push(ui.text(`账本：${current?.ledger || "暂无"}`, { size: 12, color: "text-weak", truncate: true }))
       nodes.push(ui.row({ gap: 8, justify: "end", w: "full" }, [ui.button({ text: "刷新", size: "small", onPress: view.Handler(() => refreshSession(sessionId, directory)) }), ui.button({ text: "打开设置", size: "small", onPress: view.Handler(() => { dialog.Close(); layout.OpenSettings("router-kit-t") }) })]))
       if (state.error) nodes.push(text(`错误：${state.error}`))
       return ui.col({ gap: 10, pad: 16 }, nodes)

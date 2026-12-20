@@ -13,7 +13,7 @@
 - 补丁找不到预期行：按最新文件的完整行重建上下文。只含上下文的空修改块会被预检提示。文件名相同不足以认定已恢复；同一轮、同一会话、单文件增删内容指纹一致且唯一的成功重试才会在后台关联。
 - 写入后报错或多文件部分失败：先看实际文件、差异与 `.router/sessions/<会话ID>/proxy.log`，不要重复整份写入。插件会区分本次未应用、部分完成、已写入和待核对。
 - 每轮很慢或未选档：先检查是否手选档位，再看会话详情的判官路径与耗时。设置页连接测试会发真实请求。`/judge` 是当天日志摘要，不代表本轮。
-- 模型没有绑定：刷新清单，对比角色的配置链与插件绑定，再查 `/modelmap`。仅配置声明不等于服务已加载。无配置也可以跟随会话开始。
+- 模型没有绑定：刷新清单，对比角色的主模型与插件绑定，再查 `/modelmap`。仅配置声明不等于服务已加载。无配置也可以跟随会话开始。
 - 未派活或等待超时：核对当前 Agent、任务依赖和并行额度。预算提醒与记录回收不代表任务停止。确认停止后再续作。
 - 分享问题：高级与诊断 → 预览并导出。导出使用字段白名单，判官原始日志另含用户文本，不包含在导出中。
 
@@ -101,7 +101,7 @@ node ./bin/verify.mjs
 | --- | --- | --- |
 | 运行概况 | 版本、默认 Agent、示例与刷新 | 默认 Agent 写入全局配置文件，改前确认并备份 |
 | 推理档位 | 模型清单、判官模型与连接测试 | 未固定时跟随会话，手动选档跳过判官 |
-| 任务编排 | 角色模型、共用兜底、并行 worker 数、单任务时间预算 | 默认并行 4，上游预算 20 分钟，单片最多声明 12 分钟 |
+| 任务编排 | 角色主模型、worker 档位、并行数与单任务预算 | 默认并行 4，上游预算 20 分钟，单片最多声明 12 分钟 |
 | 高级与诊断 | 派活规则、请求超时、最大输出、激进上下文策略、环境设置、日志与诊断 | 默认判官超时 8 秒，输出 256 token；observe 只观察派活规则 |
 
 插件设置使用 `ctx.storage` 的两个键。默认 Agent 单独修改全局 `opencode.jsonc` 或 `.json`。
@@ -109,7 +109,7 @@ node ./bin/verify.mjs
 | 键 | 内容 |
 | --- | --- |
 | `settings.v1` | 判官与判定参数（模型、超时、并行数、判定门、上游窗口、最大 token、激进判定、gateMode） |
-| `models.v1` | 原始 `roles` 角色链与独立的 `commonFallback`，保留第三段及后续模型和显式 `inherit` |
+| `models.v1` | `roles` 每个角色一个主模型（空 / `inherit` 表示跟随会话），以及独立 `workerVariants` |
 
 storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并行 4、上游 20 分钟、最大 256 token）。在「设置 → Router」里改，保存成功后使用新配置。默认 Agent 影响新会话，已有在途任务按原请求核对。
 
@@ -117,9 +117,9 @@ storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并
 
 ## 配置角色表（按角色绑 worker 模型）
 
-这节解决：怎么让某个 agent 固定跑在某个模型上，以及绑不上时会发生什么。
+这节解决：怎么让某个 agent 固定跑在某个主模型上，以及绑定不可用时如何获知。
 
-在设置 → Router → 任务编排里选择角色主模型和回退方式。持久化成功后才更新内存并尝试绑定；新任务看插件绑定状态，已有请求以请求时的模型为准。
+在设置 → Router → 任务编排里只选择一个角色主模型。持久化成功后才更新内存并尝试绑定；新任务看插件绑定状态，已有请求以请求时的模型为准。
 
 值的内部形式（仅供排障时读日志，不用手写）：
 
@@ -129,44 +129,37 @@ storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并
     "router": "",
     "rt-advisor": "",
     "rt-scout": "example-provider/<model>",
-    "rt-builder": ["example-provider/<model>", "example-provider/<model>"],
+    "rt-builder": "example-provider/<model>",
     "rt-verifier": "example-provider/<model>"
   }
 }
 ```
 
-- 值可以是单个 `<provider>/<modelID>`，也可以是回退链（数组），从左到右试，第一个通过检查的 rung 被绑定。每条链末尾隐式补一个 `inherit`，所以单字符串写法与从前等价。
-- `""` 或 `"inherit"` = 就地停走，该角色跟随会话模型。`["a/b", "inherit", "c/d"]` 只试 `a/b`，不行就跟随会话，`c/d` 不会被尝试。
-- 共用兜底可在角色表为空时先保存。指定主模型且没有单独回退链的角色会使用它。关闭或自定义回退链优先；跟随会话时停止向下回退。
+- 每个角色只保存一个 `<provider>/<modelID>` 主模型；旧数组迁移时只保留第一项并丢弃旧尾链与共用兜底。
+- `""` 或 `"inherit"` = 跟随会话模型。
 - 四个 worker 可在设置页分别选择固定推理档位；选项只来自其实际绑定模型的运行时清单。选择「自动」会清除固定档位；绑定或清单尚未确认时仍可清除。已保存档位不在当前清单时会显示不可用，刷新模型可重新核对。运行时还会检查实际请求模型及配置声明，固定档位不可用时不会强行应用，可在会话诊断中查看结果。
 - 只对 `router` 与 4 个 `rt-*` 生效，其他 key 一律跳过并记日志。写和撤都只动插件自己写过的那条 ref，用户手设在 agent 上的 model 不接管。
 - 没有任何角色值时，5 个 agent 全部跟随会话模型。
 - `ROUTER_KIT_T_AGENT_MODELS=0` 整体关闭（不读 storage）。改完要重启 OpenCode。
 
-### 绑定检查（每个 rung 依次过）
+### 主模型绑定检查
 
 | # | 闸 | 不过的结果 |
 | --- | --- | --- |
-| 1 | 能解析成 `<provider>/<model>` | 该 rung 跳过 |
-| 2 | 在运行时 provider/model 清单里 | 该 rung 跳过 |
+| 1 | 能解析成 `<provider>/<model>` | 主模型不可用，不绑定 |
+| 2 | 在运行时 provider/model 清单里 | 未声明则不可用；已声明则等待清单确认并限次重试 |
 
 第二个闸只认运行时清单：provider 写在 `opencode.jsonc` 里不代表 server 真加载了它，拿配置当"可用"会把运行时不可用的模型绑到 worker 上，首次派活就失败。只有运行时一个都没列出来时，才退回读 `opencode.jsonc` 的声明兜底。
 
-第一个通过两项检查的 rung 被绑定；全被拒 → 该角色不写 model = 跟随主对话，并留一条 warn 逐个列出被拒原因。完全拿不到模型清单时宁可一个都不绑。
+主模型通过两项检查后绑定。已声明的模型暂时没进运行时清单时保留 pending 状态并有限重试；重试耗尽后通知该会话。格式错误、未声明或 pending 耗尽时不绑定该 ref，改由宿主按其默认模型处理；插件不会替用户选另一个模型。
 
 ### 诊断探针
 
-默认不探活：未设置 `ROUTER_KIT_T_AGENT_PROBE`、设为空、`0` / `false` / `off` 或非法值都不发探测请求。仅显式设为 `1` / `true` / `on` 时启用，用于排障；探针会发真实请求，可能产生费用，结果只写诊断日志，不参与选模或拒绝 rung。`ROUTER_KIT_T_AGENT_PROBE_MS` 设单次探测超时，默认 `2500` 毫秒；超时算"未知"，该 rung 照常绑定。
+默认不探活：未设置 `ROUTER_KIT_T_AGENT_PROBE`、设为空、`0` / `false` / `off` 或非法值都不发探测请求。仅显式设为 `1` / `true` / `on` 时启用，用于排障；探针会发真实请求，可能产生费用，结果只写诊断日志，不改变绑定。`ROUTER_KIT_T_AGENT_PROBE_MS` 设单次探测超时，默认 `2500` 毫秒。
 
 ### 运行时模型不可用
 
-真实请求遇到 401 / 403 / 404，或正文明确点名模型缺失（如 `model_not_found`）的 400 / 5xx 时，首击将该模型标死 10 分钟，沿回退链切到下一可用段并 reload；全链耗尽才回落跟随主对话。
-
-裸 5xx 和正文含糊的 400 按模型 ref 累计，达到 `ROUTER_KIT_T_DEMOTE_AFTER` 阈值才降级；默认阈值 2，设 `0` 关闭计数降级。429 和网络错误不计数。
-
-### 自愈（不重启也能恢复）
-
-某角色的整条链上次全被拒时，下一条 prompt 会触发后台重新绑定，本轮不等待；默认每 10 分钟最多一次。健康进程的自愈检查不发请求也不写日志；显式开启诊断探针时，重新绑定可能发探测请求。间隔用 `ROUTER_KIT_T_AGENT_HEAL_MS` 调（默认 `600000`），设 `0` / `false` / `off` 关闭自愈，回到"重启才恢复"。
+绑定 ref 的真实请求遇到 401 / 403 / 404、正文点名模型缺失的 400 / 5xx，或配额耗尽 429 时，插件会向失败会话发送一次可见通知，并在会话面板保留通知。它不切换模型、不改写宿主 retry；去 Router 设置页修改主模型，或改成「跟随会话」。普通限流 429、无模型缺失文案的 400 / 5xx 和网络传输错误不触发此通知。网络错误仍走独立退避策略。
 
 ## 判官与档位
 
@@ -236,7 +229,7 @@ git status|diff|log|show|rev-parse|describe|branch|tag|ls-files|blame|shortlog|c
 
 **同指纹重试计数**：`agent` + `prompt` 完全相同算同一次任务，第 3 次起直接拒（提示改写任务或换 agent），30 分钟后自动解除。用来堵模型对同一个失败任务无限重派。
 
-**空回执不重派**：worker 以空回执结束（无 assistant 文本、无工具调用）后，同一 `parent + 片号` 的下一次派活直接被拒，提示先查该 worker 的模型链，30 分钟后自动解除。这两条与 `observe` 无关——它们判的是"这一轮会不会白烧"。
+**空回执不重派**：worker 以空回执结束（无 assistant 文本、无工具调用）后，同一 `parent + 片号` 的下一次派活直接被拒，提示先检查该 worker 的主模型，30 分钟后自动解除。这两条与 `observe` 无关——它们判的是"这一轮会不会白烧"。
 
 非空正文的首行若不符合 `STATUS:` 六态格式，记为 `failed(invalid-receipt)` 并保留原文供核对，不当作空回执，不自动重派或勾账。只有工具痕迹或缺少上下文时结果未知；宿主 completed 不代表业务成功。
 
@@ -291,7 +284,7 @@ git status|diff|log|show|rev-parse|describe|branch|tag|ls-files|blame|shortlog|c
 | 命令 | 来源 | 作用 |
 | --- | --- | --- |
 | `/restart` | 插件注册 | 重启 OpenCode（桌面版 + 后台服务），让插件 / agent 改动生效；`ROUTER_KIT_T_RESTART=0` 可关 |
-| `/modelmap` | 插件注册 | 只读：打印角色 → 模型映射（回退链整条列出） |
+| `/modelmap` | 插件注册 | 只读：打印角色主模型、绑定状态与推理档位 |
 | `/judge` | 插件注册 | 只读：读今天的判官流水，汇总成功/失败与档位分布 |
 | `/fanout` | `commands/fanout.md` | 让 router 把当前任务按可改文件域拆片并行派给 worker |
 
@@ -349,10 +342,9 @@ git status|diff|log|show|rev-parse|describe|branch|tag|ls-files|blame|shortlog|c
 - **边界任务会漂一档**：模棱两可的任务（一句半长、看不出要不要动多文件），不同次调用可能给出相邻两档，这是小模型判定的固有抖动。要稳就写清楚任务范围。
 - **能力上限取决于判定模型**：小模型够用但不精确，换大模型更准、更慢、更贵。
 - **没有自动发现**：不存在"网关挂了自动切本地"这种机制，判定失败就按上一档走。
-- **运行时降级有条件**：明确不可用首击降级，裸 5xx / 模糊 400 达到阈值才降级，429 和网络错误不计数；全链耗尽后跟随主对话。
-- **自愈不是实时的**：整条绑定链被拒后，默认每 10 分钟最多重新绑定一次，触发点是下一条 prompt。
-- **诊断探针不是健康监控**：默认关闭，启用后也不影响绑定选择；探测失败或超时不能证明网关整体不可用。
-- **`rt-builder` 跟随会话模型可能丢读图能力**：它兼「执行 + 视觉」，带图任务要求实际使用的模型能读图。可在设置页（Worker 模型）显式配视觉模型，别依赖链尾隐式补的 `inherit`；跟随的模型不具备视觉能力时，带图任务会 blocked，不猜图。
+- **主模型不会自动切换**：不可用通知会指出失败会话和原因；用户需修改主模型或选择跟随会话。
+- **诊断探针不是健康监控**：默认关闭，启用后也不改变绑定；探测失败或超时不能证明网关整体不可用。
+- **`rt-builder` 跟随会话模型可能丢读图能力**：它兼「执行 + 视觉」，带图任务要求实际使用的模型能读图。可在设置页显式配置视觉模型；跟随的模型不具备视觉能力时，带图任务会 blocked，不猜图。
 - **「同 worker 在飞相交拒」依赖宿主串行触发钩子**：这道兜底靠内存里的在飞账比对「可改文件」是否相交，两次调用必须先后进入才能互相看见。宿主若并行触发，该兜底失效（推断，未实证）。
 - **不注册开机自启、不装服务、不写注册表**：卸载就是 `node ./bin/uninstall.mjs`。
 
@@ -368,7 +360,7 @@ node test/tier-bench/variant-source.test.mjs   # 变体源优先级 + clamp 投�
 
 不要写成 `node --test test`——Node 24 会把 `test` 当模块路径，报 `Cannot find module ...\test`。条数随测试更新而变，以实跑输出为准。
 
-`test/` 下另有 `provider-record-shape.test.mjs`（catalog record 形状兼容）、`agent-heal.test.mjs`（prompt 自愈）、`agent-fallback.test.mjs`（回退链 / 诊断探针 / 运行时模型不可用，自带本地假网关）、`data-dir-discovery.test.mjs`（数据目录发现）、`install-config.test.mjs`（安装器配置）。
+`test/` 下另有 `provider-record-shape.test.mjs`（catalog record 形状兼容）、`agent-fallback.test.mjs`（主模型绑定 / 不可用通知 / 网络退避，自带本地假网关）、`data-dir-discovery.test.mjs`（数据目录发现）、`install-config.test.mjs`（安装器配置）。
 
 `test/router-kit-t.test.mjs` 里那条 `catalog 永不 resolve` 是回归用例：宿主的 `ctx.provider.list()` 永不返回时，首次 `model.resolve` 必须在 `ROUTER_KIT_T_CATALOG_TIMEOUT_MS` 内落地并按盘上声明路由，不许挂住钩子（实测 84ms 通过）。单跑它：
 
@@ -405,9 +397,7 @@ node --test --test-name-pattern="catalog 永不 resolve" test/router-kit-t.test.
 | `ROUTER_KIT_T_MAX_PARALLEL` | `4` | 在飞 worker 上限（设置页的并行 worker 数优先） |
 | `ROUTER_KIT_T_STALE_MS` | `900000` | 在飞派活告警阈值 |
 | `ROUTER_KIT_T_AGENT_MODELS` | 开 | `0` 整体关闭按角色绑模型 |
-| `ROUTER_KIT_T_AGENT_PROBE` / `_PROBE_MS` | 关 / `2500` | 诊断探针开关与超时 |
-| `ROUTER_KIT_T_AGENT_HEAL_MS` / `_DEAD_TTL_MS` | `600000` / `600000` | 自愈间隔与标死时长 |
-| `ROUTER_KIT_T_DEMOTE_AFTER` | `2` | 模糊失败累计到这个次数才降级，`0` 关闭计数 |
+| `ROUTER_KIT_T_AGENT_PROBE` / `_PROBE_MS` | 关 / `2500` | 可选诊断探针开关与超时；不改变绑定 |
 | `ROUTER_KIT_T_ALLOW_CONFIG_KEY` | 开 | `0` 不读 `opencode.jsonc` 里的内联密钥 |
 | `ROUTER_KIT_T_REASONING_EFFORT` | 开 | `0` 不在判官请求里发 `reasoning_effort` |
 | `ROUTER_KIT_T_TYPE_LEG` | 关 | `1` 恢复旧的 type 腿抬档 |

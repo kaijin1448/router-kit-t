@@ -24,7 +24,7 @@ export default Plugin.define({
     registerSession(ctx)
     function Page() {
       const [cfg, setCfg] = createSignal()
-      const [map, setMap] = createSignal({ roles: {}, chains: {}, bindings: {}, bindingRefs: {}, workerVariants: {}, modes: {}, commonFallback: "" })
+      const [map, setMap] = createSignal({ roles: {}, bindings: {}, bindingRefs: {}, workerVariants: {} })
       const [models, setModels] = createSignal([])
       const [modelWarning, setModelWarning] = createSignal("")
       const [runtimeCatalogConfirmed, setRuntimeCatalogConfirmed] = createSignal(false)
@@ -192,8 +192,12 @@ export default Plugin.define({
         const model = await pick("判官模型", cfg()?.model)
         if (model !== undefined) void save("judge", { model })
       }
+      const rolePrimary = (id) => {
+        const primary = map().roles[id]?.primary || ""
+        return primary.toLowerCase() === "inherit" ? "" : primary
+      }
       const pickRole = async (id) => {
-        const primary = await pick(`${id} · 主模型`, map().roles[id]?.primary)
+        const primary = await pick(`${id} · 主模型`, rolePrimary(id))
         if (primary !== undefined) void saveRoles(id, { roles: { [id]: { primary } } })
       }
       const variantModel = (id) => {
@@ -215,41 +219,6 @@ export default Plugin.define({
         if (!chosen) return
         const value = chosen === "auto" ? "" : chosen.startsWith("variant:") ? chosen.slice(8) : undefined
         if (value !== undefined) void saveRoles(`${id}-variant`, { workerVariants: { [id]: value } })
-      }
-      const pickCommon = async () => {
-        const value = await pick("共用兜底", map().commonFallback, "不设共用兜底")
-        if (value !== undefined) void saveRoles("common", { roles: {}, commonFallback: value })
-      }
-      const pickTail = async (id) => {
-        const current = map().modes[id] ?? "common"
-        const chosen = await ctx.dialogs.select({
-          title: `${id} · 回退方式`,
-          current,
-          options: [
-            { title: "使用共用兜底", value: "common" },
-            { title: "跟随会话，不启用兜底", value: "off" },
-            { title: "自定义完整回退链", value: "custom" },
-          ],
-        })
-        if (!chosen) return
-        if (chosen === "custom") {
-          const raw = await ctx.dialogs.prompt({
-            title: "完整回退链",
-            description: "用逗号分隔模型 ID，可用 inherit 明确停止。",
-            value: (current === "custom" ? map().chains[id]?.slice(1) || [] : []).join(", "),
-          })
-          if (raw === undefined) return
-          const tail = raw
-            .split(/[,，]/)
-            .map((s) => s.trim())
-            .filter(Boolean)
-          if (tail.some((s) => s !== "inherit" && !/^[^/\s]+\/\S+$/.test(s))) {
-            await ctx.dialogs.alert({ title: "回退链格式不正确" })
-            return
-          }
-          return saveRoles(`${id}-tail`, { roles: { [id]: { tail } } })
-        }
-        return saveRoles(`${id}-tail`, { roles: { [id]: { tail: chosen === "off" ? ["inherit"] : [] } } })
       }
       const test = async () => {
         if (busy()) return
@@ -308,14 +277,6 @@ export default Plugin.define({
           onChange={(v) => void save(group, { [key]: Number(v) })}
         />
       )
-      const commonCount = () =>
-        ROLES.filter(
-          ([id]) => {
-            const chain = map().chains[id] || []
-            return map().modes[id] === "common" && !!map().commonFallback &&
-              !!chain[0] && chain[0] !== "inherit" && chain.slice(1).includes(map().commonFallback)
-          },
-        ).length
       return (
         <ui.SettingsLayout
           title="Router"
@@ -437,22 +398,11 @@ export default Plugin.define({
                       <>
                         {hint}
                         <br />
-                        配置链：
-                        {map().chains[id]?.length
-                          ? map()
-                              .chains[id].map((x) => (!x || x === "inherit" ? "跟随会话（停止回退）" : x))
-                              .join(" → ")
-                          : "跟随会话"}
-                        {map().modes[id] === "off"
-                          ? " · 兜底已关闭"
-                          : map().modes[id] === "custom"
-                            ? " · 自定义回退链"
-                            : ""}
+                        主模型：{rolePrimary(id) || "跟随主对话"}
                         <br />
-                        运行时：{map().roleStates?.[id]?.state === "pending" ? "运行时确认中" : map().bindings[id] || "待确认绑定"}
-                        {map().roleStates?.[id]?.reason ? ` · ${map().roleStates[id].reason}` : ""}
+                        运行时：{map().bindings[id] || "待确认绑定"}
                         <br />
-                        {status(id)} {status(`${id}-tail`)} {status(`${id}-variant`)}
+                        {status(id)} {status(`${id}-variant`)}
                         <Show when={id !== "router" && map().workerVariants?.[id]}>
                           <br />
                           {variantModel(id)
@@ -466,10 +416,7 @@ export default Plugin.define({
                   >
                     <div style={{ display: "flex", "flex-wrap": "wrap", gap: "8px", "justify-content": "flex-end", "min-width": "0" }}>
                       <ui.Button {...busyProps()} onClick={() => void pickRole(id)}>
-                        {map().roles[id]?.primary || "跟随主对话"}
-                      </ui.Button>
-                      <ui.Button {...busyProps()} variant="ghost" onClick={() => void pickTail(id)}>
-                        回退方式
+                        {rolePrimary(id) || "跟随主对话"}
                       </ui.Button>
                       <Show when={id !== "router"}>
                         <ui.Button {...busyProps()} variant="ghost" onClick={() => void pickVariant(id)}>
@@ -480,15 +427,6 @@ export default Plugin.define({
                   </ui.SettingsRow>
                 )}
               </For>
-              <ui.SettingsRow
-                id="rtk-role-fallback"
-                title="共用兜底"
-                description={`${status("common")} 当前 ${map().commonFallback ? commonCount() : 0} 个角色使用。只作用于指定主模型；保留已有自定义链。`}
-              >
-                <ui.Button {...busyProps()} onClick={() => void pickCommon()}>
-                  {map().commonFallback || "未设置"}
-                </ui.Button>
-              </ui.SettingsRow>
               <ui.SettingsRow
                 id="rtk-parallel"
                 title="并行 worker 数"
@@ -610,7 +548,7 @@ export default Plugin.define({
       entries: [
         { id: "rtk-overview", title: "Router 运行概况", keywords: "status 配置 安装 就绪 诊断" },
         { id: "rtk-model", title: "判官模型", keywords: "judge model Default 自动档位" },
-        { id: "rtk-role-rt-builder", title: "Worker 模型", keywords: "worker 主模型 回退链 兜底" },
+        { id: "rtk-role-rt-builder", title: "Worker 模型", keywords: "worker 主模型 角色 模型" },
         { id: "rtk-parallel", title: "并行 worker 数", keywords: "maxParallel 并发" },
         { id: "rtk-upstream", title: "单任务时间预算", keywords: "upstreamMinutes 上游时间窗口" },
         { id: "rtk-default-agent", title: "新会话默认 Agent" },
