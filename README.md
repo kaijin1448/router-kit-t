@@ -1,6 +1,6 @@
 # router-kit-t
 
-给 OpenCode 2.x 用的档位路由与编排插件包（当前版本 3.6.4）。
+给 OpenCode 2.x 用的档位路由与编排插件包（当前版本 3.6.3）。
 
 ## 快速开始
 
@@ -249,13 +249,8 @@ git status|diff|log|show|rev-parse|describe|branch|tag|ls-files|blame|shortlog|c
 | `ROUTER_KIT_T_STALE_MS` | `900000`（15 分钟） | 单条在飞派活超过这个时长只告警一次，不打断 |
 | `ROUTER_KIT_T_RECOVERY` | 关（仅精确 `1` 启用） | 阶段 3 实验开关：执行权门、停止证据与容量分离、取消/失联保护、重启对账、需求修订；未设或非法值保持 3.6.1 行为；需同时 `ROUTER_KIT_T_GATE` 未关 |
 | `ROUTER_KIT_T_RECOVERY_TIMEOUT_MS` | `300` | 实验恢复路径的 list/get/interrupt 查询超时（毫秒）；仅实验开启时生效 |
-| `ROUTER_KIT_T_RECOVERY_SNAPSHOT` | 关（仅精确 `1` 启用） | 阶段 4 实验开关：重启对账读取父子会话关联快照（`<会话目录>/recovery.v1.json`），登记/强绑定尝试时写入、恢复 taskKey/attempt；须同时 `ROUTER_KIT_T_RECOVERY=1` 且 `ROUTER_KIT_T_GATE` 未关；未设或非法值保持 3.6.3 行为（不读快照内容、不写新格式） |
 
-以上为阶段 3/4 实验能力，默认关闭；真实宿主故障注入与重启交换映射尚未验证，不宣称默认恢复安全。
-
-**阶段 4 恢复限制**：快照只是重启后重建父子会话关联缓存的辅助，**不授权执行、不勾账、不证明停止、不自动重派**；通过校验才恢复映射与尝试代次，仅宿主明确本轮终态且无 busy/background 矛盾才可证停。快照损坏、未知版本、错父、重复、锁冲突或写失败时只读降级 unknown、不覆盖不清理旧字节，等人工核对。关掉开关即停止读写快照并保持旧字节原样；即使双开关关闭或恢复实验关闭，`sweepLedger` 仍按文件名保护含 `recovery.v1.json*`（含 `.prev`/锁/临时文件）的会话目录，不清未决、不删证据。回滚：先关闭 `ROUTER_KIT_T_RECOVERY_SNAPSHOT` 保留快照原样，人工核对在途，必要时再关闭 `ROUTER_KIT_T_RECOVERY`；不删历史、不自动恢复 `.prev`。
-
-**阶段 5 评估结论（不实施）**：不实施嵌套 worker 或每任务 worktree 等隔离能力，保持扁平派发（独立片并行、冲突片串行）；`agents/rt-*.md` 继续 deny `subagent`，`agents/router.md` 明确禁止 router 自行嵌套派发及创建隔离资源。仅当真实任务证明扁平派发无法满足隔离需求，且宿主实测确认权限不扩大、深度与并发上限、同路径与合并冲突、取消传播、崩溃隔离、重启归属等条件后才另行审批；届时默认关闭，只清理本次创建且确认无活动使用者的资源，禁止 force。
+以上两项为阶段 3 实验能力，默认关闭；真实宿主故障注入尚未验证，不宣称默认恢复安全。
 
 ### 并行策略与同一文件的改法
 

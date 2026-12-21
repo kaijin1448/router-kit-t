@@ -189,12 +189,12 @@ test("P2-window Solid 使用与已行为验证的入口相同的任务投影", (
 
 test("Psychoscript 清单、导出、注册和 RPC", async () => {
   const manifest = read("plugin/gui/plugin.toml")
-  for (const line of ['id = "router-kit-t"', 'name = "Router"', 'version = "3.6.4"', 'contract = "1.21"', 'capabilities = ["server-write"]']) assert.ok(manifest.includes(line))
+  for (const line of ['id = "router-kit-t"', 'name = "Router"', 'version = "3.6.3"', 'contract = "1.21"', 'capabilities = ["server-write"]']) assert.ok(manifest.includes(line))
   assert.equal(JSON.parse(read("package.json")).exports["./gui-experimental"], "./plugin/gui/plugin.toml")
   assert.equal(JSON.parse(read("plugin/package.json")).exports["./gui-experimental"], "./gui/plugin.toml")
   const registrations = {}, calls = []
   const nodes = new Proxy({}, { get: (_, type) => (...args) => ({ type, args }) })
-  const answers = { getSettings: { settings: { gateMode: "enforce", model: "example/judge" } }, getModelMap: { roles: { worker: { primary: "example/worker" } } }, getDiagnostics: { version: "3.6.4", logs: [] }, listModels: { models: [{ source: "runtime" }, { source: "config" }], warnings: ["模型警告"] }, getDefaultAgent: {}, getSessionStatus: { decision: { tier: "T2" }, tasks: [], notices: [], issues: [], ledger: "示例账本" } }
+  const answers = { getSettings: { settings: { gateMode: "enforce", model: "example/judge" } }, getModelMap: { roles: { worker: { primary: "example/worker" } } }, getDiagnostics: { version: "3.6.3", logs: [] }, listModels: { models: [{ source: "runtime" }, { source: "config" }], warnings: ["模型警告"] }, getDefaultAgent: {}, getSessionStatus: { decision: { tier: "T2" }, tasks: [], notices: [], issues: [], ledger: "示例账本" } }
   answers.getSessionStatus = { decision: { tier: "T2", source: "judge", ms: 1200, why: "隐藏原因" }, tasks: [...Array.from({ length: 30 }, (_, i) => ({ label: `历史${i}`, state: "账本已完成", progress: "/secret/历史路径" })), ...Array.from({ length: 6 }, (_, i) => ({ label: `活跃${i}`, state: "执行中", childID: `c${i}`, progress: "/secret/进度路径" }))], notices: [{ text: "隐藏通知" }], issues: [{ title: "提醒一", detail: "隐藏详情" }, { title: "提醒二" }, { title: "提醒三" }], ledger: "示例账本" }
   answers.getDiagnostics.lastDecision = { source: "judge", tier: "T2", why: "隐藏原因" }
   const unavailable = "主模型不可用：角色 rt-builder，模型 \"example/worker\"，原因：HTTP 404。请到 Router 设置页修改主模型，或改成「跟随会话」。"
@@ -241,7 +241,7 @@ test("Psychoscript 清单、导出、注册和 RPC", async () => {
   await parallel.args[0].onChange({ value: "0" })
   assert.equal(calls.find(([name]) => name === "updateSettings")[1].patch.maxParallel, 0)
   const rendered = JSON.stringify(page)
-  for (const value of ["3.6.4", "enforce", "example/judge", "example/worker"]) assert.ok(rendered.includes(value), value)
+  for (const value of ["3.6.3", "enforce", "example/judge", "example/worker"]) assert.ok(rendered.includes(value), value)
   const sessionRendered = JSON.stringify(registrations.dialog.render(view, { data: { sessionId: "s", directory: "/project" } }))
   assert.equal(walk(registrations.dialog.render(view, { data: { sessionId: "s", directory: "/project" } })).filter(n => n.type === "text" && n.args[0] === unavailable).length, 1)
   assert.ok(!JSON.stringify(registrations.dialog.render(view, { data: { sessionId: "other", directory: "/project" } })).includes("主模型不可用"))
@@ -271,7 +271,7 @@ test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入"
       { id: "p/m1", name: "M1", providerID: "p", providerName: "P", source: "runtime", variants: ["low", "high"] },
       { id: "p/m2", name: "M2", providerID: "p", providerName: "P", source: "runtime", variants: ["low"] },
     ], warnings: [] },
-    getDiagnostics: { version: "3.6.4", logs: [] },
+    getDiagnostics: { version: "3.6.3", logs: [] },
     getDefaultAgent: { value: "router", configPath: "", available: ["router"] },
   }
   answers.updateSettings = { settings: { ...answers.getSettings.settings, model: "p/m1" } }
@@ -333,7 +333,7 @@ async function rpcRetryHarness(handler) {
   const answers = {
     getSettings: { settings: { gateMode: "enforce", model: "example/judge" } },
     getModelMap: { roles: {}, bindingRefs: {}, workerVariants: {}, bindings: {} },
-    getDiagnostics: { version: "3.6.4", logs: [] },
+    getDiagnostics: { version: "3.6.3", logs: [] },
     listModels: { models: [], warnings: [] },
     getDefaultAgent: { value: "router", configPath: "", available: [] },
   }
@@ -383,7 +383,7 @@ test("hotfix RPC 启动期不可用：先失败后成功会重试并正常加载
   const rendered = JSON.stringify(h.page())
   assert.ok(rendered.includes("settingsList"), "应渲染设置分区")
   assert.ok(rendered.includes("运行概况"), "应渲染设置内容")
-  assert.ok(rendered.includes("3.6.4"), "应显示诊断版本")
+  assert.ok(rendered.includes("3.6.3"), "应显示诊断版本")
   assert.ok(!rendered.includes("RPC is unavailable"), "不应残留错误文案")
   assert.ok(!rendered.includes("错误："), "不应显示错误节点")
 })

@@ -1,6 +1,6 @@
 {
   "name": "router-kit-t",
-  "version": "3.6.4",
+  "version": "3.6.3",
   "description": "OpenCode Router/Worker orchestration plugin with a settings page",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",
@@ -17,7 +17,6 @@
     "plugin/config-storage.js",
     "plugin/diagnostics.js",
     "plugin/session-status.js",
-    "plugin/orchestration-recovery.js",
     "plugin/gui-experimental.cjs",
     "plugin/gui/",
     "agents/",

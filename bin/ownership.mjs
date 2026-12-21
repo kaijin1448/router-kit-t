@@ -8,7 +8,6 @@ export const pluginFiles = [
   "config-storage.js",
   "diagnostics.js",
   "session-status.js",
-  "orchestration-recovery.js",
   "gui-experimental.cjs",
   "gui/plugin.toml",
   "gui/init.js",
