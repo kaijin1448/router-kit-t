@@ -42,7 +42,7 @@
  * the switch keeps the old behaviour reachable without a redeploy.
  */
 
-const VERSION = "3.6.3"
+const VERSION = "3.6.5"
 
 /**
  * Env:
