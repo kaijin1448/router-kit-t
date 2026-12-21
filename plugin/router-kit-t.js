@@ -42,7 +42,7 @@
  * the switch keeps the old behaviour reachable without a redeploy.
  */
 
-const VERSION = "3.6.3"
+const VERSION = "3.6.4"
 
 /**
  * Env:
@@ -187,6 +187,7 @@ import { fileURLToPath } from "node:url"
 import { initConfigFromStorage, initRoleMapFromStorage, migrateRoleConfig, rolePrimary } from "./config-storage.js"
 import { Plugin } from "@opencode/plugin"
 import { RouterKitRpc } from "./rpc.js"
+import { readSnapshot, snapshotEnabled, snapshotPaths, updateSnapshot } from "./orchestration-recovery.js"
 import { getDiagnostics, recordDiagnostic } from "./diagnostics.js"
 import { createSessionStatus } from './session-status.js'
 
@@ -5121,6 +5122,20 @@ function sweepLedger(base, now, activeSessionIDs) {
   for (const session of ledgerEntries(root)) {
     if (!session.isDirectory() || active.has(canonicalPath(session.name))) continue
     const dir = join(root, session.name)
+    // 阶段 4：即使恢复/快照开关关闭，含快照、备份、锁或未完成事务文件的会话目录一律不清
+    // （不清未决、不删证据）；开关关闭时也不读快照内容、不写新格式。
+    let snapshotArtifacts = false
+    try {
+      for (const entry of ledgerEntries(dir)) {
+        if (String(entry.name).startsWith("recovery.v1.json")) {
+          snapshotArtifacts = true
+          break
+        }
+      }
+    } catch {
+      snapshotArtifacts = true
+    }
+    if (snapshotArtifacts) continue
     const progressDir = join(dir, "progress")
     let newestMtime = -Infinity
     const expiredProgress = []
@@ -5784,6 +5799,82 @@ function recoveryTimeoutMs() {
   return Number.isFinite(raw) && raw > 0 ? raw : 300
 }
 
+/* --- 阶段 4 最小关联快照接入（仅 snapshotEnabled()：RECOVERY=1 且 RECOVERY_SNAPSHOT=1 且总门未关）
+ * 快照只用于重启后重建关联缓存，不授权执行、不证明停止、不自动重派或勾账。写路径只有两条：
+ *   - trackInflight 成功登记新尝试或合法续派（pending/direct/resume）
+ *   - completeInflight 的明确调用身份 + 宿主返回 child 唯一匹配强绑定（direct）
+ * release/cancel/巡检/对账均不写终态、不删条目；快照不可用（锁/损坏/未知版本）只读降级 unknown。
+ * ------------------------------------------------------------------------------------------- */
+function snapshotActive() {
+  try {
+    return snapshotEnabled(process.env)
+  } catch {
+    return false
+  }
+}
+
+function snapshotRevisionDigest(intent) {
+  return createHash("sha256").update(String(intent ?? ""), "utf8").digest("hex")
+}
+
+function snapshotScopeDigest(paths) {
+  const list = (Array.isArray(paths) ? paths : []).map((p) => canonicalPath(String(p ?? ""))).sort()
+  return createHash("sha256").update(list.join("\n"), "utf8").digest("hex")
+}
+
+/** 快照条目只存关联与摘要：不含 prompt、原始 call 指纹、回执或停止标志。 */
+function snapshotUpsert(ctx, parentSessionID, entry) {
+  try {
+    if (!snapshotActive()) return null
+    const parent = String(parentSessionID ?? "")
+    if (!parent || !entry || typeof entry !== "object") return null
+    if (typeof entry.taskKey !== "string" || !entry.taskKey || typeof entry.sliceId !== "string" || !entry.sliceId) return null
+    const base = gateBase(ctx, { sessionID: parent })
+    if (!base) return null
+    const res = updateSnapshot(base, parent, (cur) => {
+      const prev = Array.isArray(cur.entries) ? cur.entries : []
+      const kept = prev.filter((e) => e && e.taskKey !== entry.taskKey && !(entry.childSessionID && e.childSessionID === entry.childSessionID))
+      kept.push({ ...entry })
+      return { entries: kept }
+    })
+    if (res.status !== "ok") {
+      log(`recovery snapshot: parent=${parent} task=${entry.taskKey} skipped (${res.status}${res.reason ? `: ${res.reason}` : ""}) -- old bytes kept`)
+    }
+    return res
+  } catch (error) {
+    log(`recovery snapshot: upsert failed (${message(error)}) -- old bytes kept`)
+    return null
+  }
+}
+
+/** 读快照；残锁或锁冲突同样按只读 unknown 处理（不改字节、不抢锁）。 */
+function snapshotReadChecked(base, parentSessionID) {
+  try {
+    if (!snapshotActive()) return { status: "disabled" }
+    let paths
+    try {
+      paths = snapshotPaths(base, parentSessionID)
+    } catch (error) {
+      return { status: "unknown", reason: message(error) }
+    }
+    if (lstatSync(paths.lock, { throwIfNoEntry: false })) {
+      return { status: "locked", reason: "存在锁文件（并发写或残留锁）" }
+    }
+    return readSnapshot(base, parentSessionID, process.env)
+  } catch (error) {
+    return { status: "unknown", reason: message(error) }
+  }
+}
+
+function restartBusyConflict(session) {
+  const values = [session?.busy, session?.result?.busy, session?.data?.busy, session?.status, session?.result?.status, session?.data?.status]
+  for (const value of values) {
+    if (value === true) return true
+    if (typeof value === "string" && ["busy", "running", "working", "in_progress"].includes(value.trim().toLowerCase())) return true
+  }
+  return false
+}
+
 /** 宿主已明确证实本轮终态（或已确认取消）才叫"证停"；容量释放不等于证停。 */
 function recordStopConfirmed(record) {
   if (!record || typeof record !== "object") return true
@@ -5973,14 +6064,250 @@ function retryRestartReconciles() {
   }
 }
 
+/** 分页 session.list + get 核直属身份（父、agent 必须 rt-*）；供原 #23 与快照路径共用。 */
+async function listVerifiedRestartChildren(ctx, parentID) {
+  const list = ctx?.session?.list
+  if (typeof list !== "function") return { ok: false, why: "no-list" }
+  const rows = []
+  let cursor
+  try {
+    do {
+      const query = cursor ? { parentID, cursor, limit: RECOVER_LIST_LIMIT } : { parentID, limit: RECOVER_LIST_LIMIT }
+      const page = await withTimeout(Promise.resolve().then(() => list.call(ctx.session, query)), recoveryTimeoutMs(), "session.list")
+      const pageRows = sessionPageRows(page)
+      if (!pageRows) throw new Error("session.list returned an invalid page")
+      rows.push(...pageRows)
+      cursor = page?.cursor?.next ?? page?.data?.cursor?.next ?? undefined
+    } while (cursor)
+  } catch (error) {
+    return { ok: false, why: /timed out/.test(String(message(error))) ? "list-timeout" : "list-failed" }
+  }
+  const verified = []
+  for (const listedRow of rows) {
+    const id = typeof listedRow?.id === "string" ? listedRow.id : ""
+    if (!id || id === parentID || inflight.has(id)) continue
+    if (typeof ctx?.session?.get !== "function") return { ok: false, why: "no-get" }
+    let session
+    try {
+      const got = await withTimeout(Promise.resolve().then(() => ctx.session.get({ sessionID: id })), recoveryTimeoutMs(), "session.get")
+      session = got && typeof got === "object" && "data" in got ? got.data : got
+    } catch (error) {
+      return { ok: false, why: /timed out/.test(String(message(error))) ? "get-timeout" : "get-failed" }
+    }
+    if (!session || String(session.id ?? session.sessionID ?? "") !== id) continue
+    if (String(session.parentID ?? "") !== parentID) continue
+    if (typeof session.agent !== "string" || !/^rt-/.test(session.agent)) continue
+    verified.push(session)
+  }
+  return { ok: true, verified }
+}
+
+/**
+ * 阶段 4 快照版重启对账：按快照条目核宿主直属父子、角色、当前账本唯一 taskKey、修订与范围摘要。
+ * 显式宿主关联冲突、重复绑定、未绑定、缺观测/快照不可用一律 unknown 并保留冲突占用；
+ * 通过校验才恢复映射与 taskAttempts 最大值；仅宿主本轮明确终态且无 busy/background 矛盾可证停。
+ * 快照本身不授权执行、不勾账、不自动重派；本函数不写快照（只读）。
+ */
+async function reconcileRestartWithSnapshot(ctx, parentID, todoFile, base, snapRead) {
+  const states = restartStateMap(ctx)
+  const state = states.get(parentID) ?? {}
+  states.set(parentID, state)
+  const fail = (why) => {
+    state.failed = true
+    state.reconciled = false
+    restartRetry.add(ctx)
+    log(`restart reconcile pending parent=${parentID} (${why}) -- gate stays conservative`)
+    return false
+  }
+  const plan = readTodoPlan(base, parentID)
+  if (!plan.ok) return fail("plan-unreadable")
+  const fetched = await listVerifiedRestartChildren(ctx, parentID)
+  if (!fetched.ok) return fail(fetched.why)
+  const verified = fetched.verified
+  const mono = monoNow()
+  const addUnknownRecord = (childID, session, reason, conflict) => {
+    if (!childID || inflight.has(childID)) return
+    const created = sessionCreatedAt(session) ?? Date.now()
+    inflight.set(childID, {
+      owner: ctx, childSessionID: childID, parentSessionID: parentID,
+      agent: String(session?.agent ?? ""),
+      slice: "", at: created, startedAt: created, atMono: mono, startedMono: mono,
+      id: `restart:${childID}`, callId: `restart:${childID}`, budgetMin: null, progressPath: "",
+      rowPaths: [], sliceId: "", rowIntent: "", taskKey: "", attempt: 1, pending: false,
+      completeState: null, unknown: true, unknownReason: reason,
+      stopEvidence: { kind: "restart-reconcile-snapshot", unbound: true, reason, conflict: conflict ?? null, at: Date.now() },
+      stopConfirmed: false, cancelRequested: false, cancelConfirmed: false, cancelResponse: null,
+      backgroundBlocked: session ? sessionBackgroundHasChild(session, childID) : false,
+      notifiedStale: false, notifiedIdle: false, notifiedComplete: true,
+      finalOutcome: null, released: false, releasedMono: null, superseded: false,
+      recovered: true, recoveredUnbound: true,
+    })
+  }
+  // 损坏/未知版本/残锁/符号链接：只读降级 unknown，不信任任何条目、不释放、不写快照；保持保守门。
+  if (snapRead.status !== "ok") {
+    const statusReason = snapRead.status === "locked" ? "snapshot-locked" : "snapshot-unknown"
+    for (const session of verified) {
+      addUnknownRecord(String(session.id ?? session.sessionID ?? "").trim(), session, statusReason, snapRead.reason ?? snapRead.status)
+    }
+    try {
+      statusByContext.get(ctx)?.notice(parentID, `重启对账：关联快照不可用（${snapRead.status}${snapRead.reason ? `：${snapRead.reason}` : ""}），全部保留 unknown，不自动恢复/清理，请人工核对。`)
+    } catch {}
+    return fail(`snapshot-${snapRead.status}`)
+  }
+  const entries = snapRead.snapshot.entries
+  const planTasks = []
+  plan.blocks.forEach((block, blockIndex) => {
+    block.rows.forEach((row, rowIndex) => {
+      const id = todoRowId(row)
+      if (!id) return
+      planTasks.push({ row, id, key: taskKeyOf(blockIndex + 1, id, rowIndex), blockIndex, rowIndex })
+    })
+  })
+  const keyCount = new Map()
+  for (const task of planTasks) keyCount.set(task.key, (keyCount.get(task.key) ?? 0) + 1)
+  // 条目校验：当前账本唯一 taskKey、片号一致、未作废、修订与范围摘要一致
+  const entryState = entries.map((entry) => {
+    const task = planTasks.find((t) => t.key === entry.taskKey) ?? null
+    if (!task) return { entry, ok: false, reason: "revision-changed", task: null }
+    if ((keyCount.get(entry.taskKey) ?? 0) !== 1 || task.id !== entry.sliceId) return { entry, ok: false, reason: "revision-changed", task }
+    const row = task.row
+    if (revisionMarkerOf(row).voided || revisionRowVoided(plan, row)) return { entry, ok: false, reason: "revision-changed", task }
+    const revDigest = snapshotRevisionDigest(JSON.stringify(row))
+    const scopeDigest = snapshotScopeDigest(cellPaths(row["可改文件"]))
+    if (revDigest !== entry.revisionDigest || scopeDigest !== entry.scopeDigest) return { entry, ok: false, reason: "revision-changed", task }
+    return { entry, ok: true, reason: null, task }
+  })
+  const byChild = new Map()
+  entries.forEach((entry, idx) => { if (entry.childSessionID) byChild.set(entry.childSessionID, idx) })
+  const claims = new Map()
+  const perChild = []
+  for (const session of verified) {
+    const childID = String(session.id ?? session.sessionID ?? "").trim()
+    if (!childID || inflight.has(childID)) continue
+    let claimed = byChild.has(childID) ? byChild.get(childID) : null
+    const explicitTask = String(session.taskKey ?? session.metadata?.taskKey ?? "").trim()
+    const explicitSlice = String(session.sliceId ?? session.metadata?.sliceId ?? "").trim().replace(/[^0-9]/g, "")
+    if (claimed === null && explicitTask) {
+      const idx = entries.findIndex((e) => e.taskKey === explicitTask)
+      if (idx >= 0) claimed = idx
+    }
+    if (claimed === null && explicitSlice) {
+      const idx = entries.findIndex((e) => e.sliceId === explicitSlice)
+      if (idx >= 0) claimed = idx
+    }
+    if (claimed !== null) {
+      if (!claims.has(claimed)) claims.set(claimed, new Set())
+      claims.get(claimed).add(childID)
+    }
+    perChild.push({ session, childID, claimed, explicitTask, explicitSlice })
+  }
+  const matchedEntries = new Set()
+  const restoredAttempts = new Map()
+  let restoredCount = 0
+  let unknownCount = 0
+  for (const item of perChild) {
+    const { session, childID, claimed, explicitTask, explicitSlice } = item
+    const es = claimed === null ? null : entryState[claimed]
+    let conflict = null
+    if (claimed === null || !es.ok) conflict = claimed === null ? "restart-unbound" : es.reason
+    else {
+      const entry = es.entry
+      if (entry.childSessionID === "") conflict = "restart-unbound"
+      else if ((claims.get(claimed)?.size ?? 0) > 1) conflict = "duplicate-binding"
+      else if (entry.agent !== String(session.agent ?? "")) conflict = "agent-mismatch"
+      else if (explicitTask && explicitTask !== entry.taskKey) conflict = "host-conflict"
+      else if (explicitSlice && explicitSlice !== entry.sliceId) conflict = "host-conflict"
+      else if (entry.childSessionID !== childID) conflict = "host-conflict"
+    }
+    if (conflict) {
+      addUnknownRecord(childID, session, conflict, conflict)
+      unknownCount += 1
+      continue
+    }
+    const entry = es.entry
+    const row = es.task.row
+    const created = sessionCreatedAt(session) ?? Date.now()
+    const rawOutcome = hostTerminalOutcome(session)
+    const bgConflict = rawOutcome !== "" && sessionBackgroundHasChild(session, childID)
+    const busyConflict = rawOutcome !== "" && restartBusyConflict(session)
+    const outcome = bgConflict || busyConflict ? "" : rawOutcome
+    matchedEntries.add(claimed)
+    restoredAttempts.set(entry.taskKey, Math.max(restoredAttempts.get(entry.taskKey) ?? 0, entry.attempt))
+    inflight.set(childID, {
+      owner: ctx, childSessionID: childID, parentSessionID: parentID, agent: String(session.agent ?? ""),
+      slice: String(row["片"] ?? "").replace(/[`*~]/g, "").replace(/\s+/g, " ").trim().slice(0, 40),
+      at: created, startedAt: created, atMono: mono, startedMono: mono,
+      id: `restart:${childID}`, callId: `restart:${childID}`, budgetMin: null, progressPath: "",
+      rowPaths: cellPaths(row["可改文件"]), sliceId: es.task.id, rowIntent: JSON.stringify(row),
+      taskKey: entry.taskKey, attempt: entry.attempt, pending: false,
+      completeState: outcome ? "cancelled" : null,
+      unknown: !outcome,
+      unknownReason: outcome ? null : bgConflict || busyConflict ? "restart-terminal-conflict" : "restart-restored",
+      stopConfirmed: !!outcome,
+      stopEvidence: { kind: "restart-reconcile-snapshot", outcome: outcome || "", backgroundConflict: bgConflict, busyConflict, at: Date.now() },
+      cancelRequested: false,
+      cancelConfirmed: ["cancelled", "canceled", "interrupted", "aborted"].includes(outcome),
+      cancelResponse: null, backgroundBlocked: bgConflict || sessionBackgroundHasChild(session, childID),
+      notifiedStale: false, notifiedIdle: false, notifiedComplete: true,
+      finalOutcome: outcome || null, released: !!outcome, releasedMono: outcome ? mono : null,
+      superseded: false, recovered: true, recoveredSnapshot: true, binding: entry.binding,
+    })
+    restoredCount += 1
+  }
+  // 缺观测/未通过校验的条目：保留 unknown 占位与冲突占用，不猜绑定、不恢复代次
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    if (matchedEntries.has(idx)) continue
+    const entry = entries[idx]
+    const es = entryState[idx]
+    const key = `restart-unobserved:${parentID}:${entry.taskKey}`
+    if (inflight.has(key)) continue
+    const row = es.task?.row ?? null
+    const reason = es.ok ? "restart-unobserved" : es.reason
+    inflight.set(key, {
+      owner: ctx, childSessionID: "", parentSessionID: parentID, agent: String(entry.agent ?? ""),
+      slice: row ? String(row["片"] ?? "").replace(/[`*~]/g, "").replace(/\s+/g, " ").trim().slice(0, 40) : "",
+      at: Date.now(), startedAt: Date.now(), atMono: mono, startedMono: mono,
+      id: key, callId: key, budgetMin: null, progressPath: "",
+      rowPaths: row ? cellPaths(row["可改文件"]) : [], sliceId: entry.sliceId, rowIntent: row ? JSON.stringify(row) : "",
+      taskKey: entry.taskKey, attempt: entry.attempt, pending: false, completeState: null,
+      unknown: true, unknownReason: reason,
+      stopEvidence: { kind: "restart-reconcile-snapshot", unobserved: true, reason, at: Date.now() },
+      stopConfirmed: false, cancelRequested: false, cancelConfirmed: false, cancelResponse: null,
+      backgroundBlocked: false, notifiedStale: false, notifiedIdle: false, notifiedComplete: true,
+      finalOutcome: null, released: false, releasedMono: null, superseded: false, recovered: true,
+    })
+    unknownCount += 1
+    if (es.ok) {
+      try {
+        statusByContext.get(ctx)?.notice(parentID, `重启对账：快照条目 #${entry.sliceId}（${entry.taskKey}）无宿主可观测尝试，保留 unknown，请人工核对（不自动重派）。`)
+      } catch {}
+    }
+  }
+  // 仅通过校验已恢复映射的条目恢复 taskAttempts 最大值（后续重试 attempt+1）
+  for (const [taskKey, maxAttempt] of restoredAttempts) {
+    taskAttempts.set(`${parentID}|${taskKey}`, { attempt: maxAttempt, childSessionID: "" })
+  }
+  restartPendingLedgers.delete(canonicalPath(todoFile))
+  state.reconciled = true
+  state.failed = false
+  state.attempts = (state.attempts ?? 0) + 1
+  log(`restart reconcile (snapshot) done parent=${parentID} restored=${restoredCount} unknown=${unknownCount} entries=${entries.length} list=${verified.length}`)
+  return true
+}
+
 /**
  * 重启对账：先读会话账本（todo.md），再分页 session.list，再 get 核直属身份（父/agent/rt-*）。
  * 仅强关联（显式 taskKey/sliceId 或 prompt 片号唯一命中该 worker 行）才恢复为 inflight 正式记录；
  * 缺绑定的历史 child 以无 taskKey 的 unknown 保留；旧表无观测的行保留 unknown 并提示人工核对。
  * 不将空列表当停止，不用时间窗猜旧代次；结果只写既有 inflight 权威，不写第二份状态源。
+ * 阶段 4：快照开关开启且存在快照（非 missing）时走快照对账；missing/禁用走下面原 #23 逻辑不变。
  */
 async function reconcileRestartForParent(ctx, parentID, todoFile) {
   const base = gateBase(ctx, { sessionID: parentID })
+  const snapRead = snapshotReadChecked(base, parentID)
+  if (snapRead && snapRead.status !== "disabled" && snapRead.status !== "missing") {
+    return reconcileRestartWithSnapshot(ctx, parentID, todoFile, base, snapRead)
+  }
   const plan = readTodoPlan(base, parentID)
   const states = restartStateMap(ctx)
   const state = states.get(parentID) ?? {}
@@ -7628,6 +7955,18 @@ function trackInflight(event, locate, ctx) {
     }
     // Object identity is the round token: context from the previous round cannot commit.
     inflight.set(resumeSessionID, refreshed)
+    if (located.intent && refreshed.taskKey) {
+      snapshotUpsert(ctx, parentSessionID, {
+        taskKey: refreshed.taskKey,
+        sliceId: located.id || String(existing?.sliceId ?? ""),
+        agent: refreshed.agent,
+        attempt,
+        childSessionID: resumeSessionID,
+        revisionDigest: snapshotRevisionDigest(located.intent),
+        scopeDigest: snapshotScopeDigest(located.paths),
+        binding: "resume",
+      })
+    }
     return true
   }
   // 新尝试：同一 Task 的旧代次标 superseded（迟到 / 重复回执不许改写新 attempt）。
@@ -7686,6 +8025,19 @@ function trackInflight(event, locate, ctx) {
     cancelConfirmed: false,
     stopConfirmed: false, stopEvidence: null, unknownReason: null, cancelResponse: null, backgroundBlocked: false,
   })
+  // 阶段 4：新尝试成功登记后 upsert 快照（pending；未绑定 child 为空）；只存关联与摘要。
+  if (located.intent && taskKey && located.id) {
+    snapshotUpsert(ctx, parentSessionID, {
+      taskKey,
+      sliceId: located.id,
+      agent: String(event?.input?.agent ?? event?.args?.agent ?? ""),
+      attempt,
+      childSessionID: "",
+      revisionDigest: snapshotRevisionDigest(located.intent),
+      scopeDigest: snapshotScopeDigest(located.paths),
+      binding: "pending",
+    })
+  }
   return true
 }
 
@@ -7717,8 +8069,14 @@ function completeInflight(event, ctx) {
   const scoped = [...inflight.entries()].filter(([, row]) => row.owner === ctx && row.parentSessionID === parentSessionID)
   const exact = scoped.filter(([, row]) => row.callId === identity)
   let match
-  if (exact.length === 1) match = exact[0]
-  else if (exact.length === 0) {
+  let strong = false
+  if (exact.length === 1) {
+    match = exact[0]
+    // 阶段 4：明确调用身份匹配才允许升级为持久强绑定（direct）。
+    // dispatchIdentity 在没有显式调用 ID 时会回退为 fp:<agent>|<firstLine> 指纹；before/after
+    // 两边同指纹也会 exact 命中，但那是弱匹配，不得作为持久强证据。
+    strong = identity.startsWith("id:") && String(match[1].callId ?? "").startsWith("id:")
+  } else if (exact.length === 0) {
     const pending = scoped.filter(([, row]) => row.pending)
     // An after-only ID can match a unique fingerprint-only before, not a conflicting ID.
     const agent = event?.input?.agent ?? event?.args?.agent
@@ -7736,7 +8094,22 @@ function completeInflight(event, ctx) {
       .catch((error) => log(`inflight recover: ${message(error)} -- placeholder stays pending`))
     return null
   }
-  return bindInflightChild(matchedKey, record, childSessionID)
+  const bound = bindInflightChild(matchedKey, record, childSessionID)
+  // 阶段 4：仅强绑定路径（明确调用身份 + 宿主返回 child 唯一匹配）更新 childSessionID/binding=direct；
+  // recoverInflightChild 的 agent+时间窗补绑不写快照、不升级为持久强证据。
+  if (bound && strong && bound.taskKey && bound.sliceId && bound.rowIntent) {
+    snapshotUpsert(ctx, parentSessionID, {
+      taskKey: bound.taskKey,
+      sliceId: bound.sliceId,
+      agent: bound.agent,
+      attempt: bound.attempt,
+      childSessionID,
+      revisionDigest: snapshotRevisionDigest(bound.rowIntent),
+      scopeDigest: snapshotScopeDigest(bound.rowPaths),
+      binding: "direct",
+    })
+  }
+  return bound
 }
 
 /** 下界为派发时刻（不容许提前）；上界保留宿主墙钟最多 1 分钟的前跳容差。 */
@@ -10651,7 +11024,7 @@ async function registerIdleRelease(ctx) {
         }
         // #22 提交前复核 owner/记录对象/轮次：异步返回不得改写别人的或上一轮的记录。
         if (current && current.owner !== ctx) return
-        if (current && (current.owner !== ctx || current.pending || current.released || current.completeState || (current.unknown && !(recoveryEnabled() && ["query-timeout", "lost", "revision-cancelled"].includes(current.unknownReason))))) return
+        if (current && (current.owner !== ctx || current.pending || current.released || current.completeState || (current.unknown && !(recoveryEnabled() && ["query-timeout", "lost", "revision-cancelled", "restart-restored"].includes(current.unknownReason))))) return
         if (current?.superseded) {
           // A bare host idle may return the old slot, but must not accept a receipt or touch its Task.
           if (!expected && !Array.isArray(payload?.messages) && !payload?.status && !payload?.result && !payload?.error && payload?.success == null && idleReleaseEnabled()) {
