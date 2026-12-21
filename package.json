@@ -1,6 +1,6 @@
 {
   "name": "router-kit-t",
-  "version": "3.6.2",
+  "version": "3.6.3",
   "description": "OpenCode Router/Worker orchestration plugin with a settings page",
   "type": "module",
   "license": "SEE LICENSE IN LICENSE",

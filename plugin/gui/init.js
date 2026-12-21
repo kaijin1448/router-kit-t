@@ -12,11 +12,35 @@ module.exports = plugin.defineWindow((ctx) => {
   const state = { settings: null, map: {}, diagnostics: {}, models: [], modelWarnings: [], agent: {}, error: "", test: "" }
   let loading = false, sessionKey = "", session = null, request = 0, timer
   const fire = () => changed.Fire()
+  // 宿主启动期插件 RPC 尚未注册时返回该错误，重试 120 次 × 500ms（约 60s 窗口）后放弃。
+  const RPC_UNAVAILABLE = /^RPC is unavailable\b/i
+  const rpcUnavailable = (value) => {
+    const message = typeof value === "string" ? value : String(value?.message ?? value ?? "")
+    return RPC_UNAVAILABLE.test(message) || message.includes("rpc.unavailable")
+  }
   const rpc = async (method, input = {}, directory) => {
-    const result = await server.RpcAsync("router-kit-t", method, input, directory ? { directory } : {})
-    if (!result.ok) throw Error(result.error || result.text || `RPC ${method} 失败`)
-    const body = result.json
-    return body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "output") ? body.output : body
+    for (let attempt = 0; ; attempt++) {
+      let result
+      try {
+        result = await server.RpcAsync("router-kit-t", method, input, directory ? { directory } : {})
+      } catch (e) {
+        if (attempt < 120 && rpcUnavailable(e)) {
+          await new Promise((resolve) => setTimeout(resolve, 500))
+          continue
+        }
+        throw e
+      }
+      if (!result.ok) {
+        const error = result.error || result.text || `RPC ${method} 失败`
+        if (attempt < 120 && (rpcUnavailable(result.error) || rpcUnavailable(result.text))) {
+          await new Promise((resolve) => setTimeout(resolve, 500))
+          continue
+        }
+        throw Error(error)
+      }
+      const body = result.json
+      return body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "output") ? body.output : body
+    }
   }
   const fail = (e) => { state.error = String(e?.message || e); toast.Error("Router 操作失败", state.error); fire() }
   const load = async () => {

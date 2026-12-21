@@ -189,12 +189,12 @@ test("P2-window Solid 使用与已行为验证的入口相同的任务投影", (
 
 test("Psychoscript 清单、导出、注册和 RPC", async () => {
   const manifest = read("plugin/gui/plugin.toml")
-  for (const line of ['id = "router-kit-t"', 'name = "Router"', 'version = "3.6.2"', 'contract = "1.21"', 'capabilities = ["server-write"]']) assert.ok(manifest.includes(line))
+  for (const line of ['id = "router-kit-t"', 'name = "Router"', 'version = "3.6.3"', 'contract = "1.21"', 'capabilities = ["server-write"]']) assert.ok(manifest.includes(line))
   assert.equal(JSON.parse(read("package.json")).exports["./gui-experimental"], "./plugin/gui/plugin.toml")
   assert.equal(JSON.parse(read("plugin/package.json")).exports["./gui-experimental"], "./gui/plugin.toml")
   const registrations = {}, calls = []
   const nodes = new Proxy({}, { get: (_, type) => (...args) => ({ type, args }) })
-  const answers = { getSettings: { settings: { gateMode: "enforce", model: "example/judge" } }, getModelMap: { roles: { worker: { primary: "example/worker" } } }, getDiagnostics: { version: "3.6.2", logs: [] }, listModels: { models: [{ source: "runtime" }, { source: "config" }], warnings: ["模型警告"] }, getDefaultAgent: {}, getSessionStatus: { decision: { tier: "T2" }, tasks: [], notices: [], issues: [], ledger: "示例账本" } }
+  const answers = { getSettings: { settings: { gateMode: "enforce", model: "example/judge" } }, getModelMap: { roles: { worker: { primary: "example/worker" } } }, getDiagnostics: { version: "3.6.3", logs: [] }, listModels: { models: [{ source: "runtime" }, { source: "config" }], warnings: ["模型警告"] }, getDefaultAgent: {}, getSessionStatus: { decision: { tier: "T2" }, tasks: [], notices: [], issues: [], ledger: "示例账本" } }
   answers.getSessionStatus = { decision: { tier: "T2", source: "judge", ms: 1200, why: "隐藏原因" }, tasks: [...Array.from({ length: 30 }, (_, i) => ({ label: `历史${i}`, state: "账本已完成", progress: "/secret/历史路径" })), ...Array.from({ length: 6 }, (_, i) => ({ label: `活跃${i}`, state: "执行中", childID: `c${i}`, progress: "/secret/进度路径" }))], notices: [{ text: "隐藏通知" }], issues: [{ title: "提醒一", detail: "隐藏详情" }, { title: "提醒二" }, { title: "提醒三" }], ledger: "示例账本" }
   answers.getDiagnostics.lastDecision = { source: "judge", tier: "T2", why: "隐藏原因" }
   const unavailable = "主模型不可用：角色 rt-builder，模型 \"example/worker\"，原因：HTTP 404。请到 Router 设置页修改主模型，或改成「跟随会话」。"
@@ -241,7 +241,7 @@ test("Psychoscript 清单、导出、注册和 RPC", async () => {
   await parallel.args[0].onChange({ value: "0" })
   assert.equal(calls.find(([name]) => name === "updateSettings")[1].patch.maxParallel, 0)
   const rendered = JSON.stringify(page)
-  for (const value of ["3.6.2", "enforce", "example/judge", "example/worker"]) assert.ok(rendered.includes(value), value)
+  for (const value of ["3.6.3", "enforce", "example/judge", "example/worker"]) assert.ok(rendered.includes(value), value)
   const sessionRendered = JSON.stringify(registrations.dialog.render(view, { data: { sessionId: "s", directory: "/project" } }))
   assert.equal(walk(registrations.dialog.render(view, { data: { sessionId: "s", directory: "/project" } })).filter(n => n.type === "text" && n.args[0] === unavailable).length, 1)
   assert.ok(!JSON.stringify(registrations.dialog.render(view, { data: { sessionId: "other", directory: "/project" } })).includes("主模型不可用"))
@@ -271,7 +271,7 @@ test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入"
       { id: "p/m1", name: "M1", providerID: "p", providerName: "P", source: "runtime", variants: ["low", "high"] },
       { id: "p/m2", name: "M2", providerID: "p", providerName: "P", source: "runtime", variants: ["low"] },
     ], warnings: [] },
-    getDiagnostics: { version: "3.6.2", logs: [] },
+    getDiagnostics: { version: "3.6.3", logs: [] },
     getDefaultAgent: { value: "router", configPath: "", available: ["router"] },
   }
   answers.updateSettings = { settings: { ...answers.getSettings.settings, model: "p/m1" } }
@@ -325,4 +325,96 @@ test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入"
   assert.deepEqual([...selects.at(-1).options].map(o => o.value), ["__none__"], "清单为空也能改成跟随主对话")
   assert.deepEqual({ ...calls.findLast(([name]) => name === "updateModelMap")[1].roles["rt-scout"] }, { primary: "" })
   assert.equal(prompts.length, 0, "模型与档位选择不得走 PromptAsync 手写")
+})
+
+async function rpcRetryHarness(handler) {
+  const registrations = {}, timers = [], toasts = [], calls = []
+  const nodes = new Proxy({}, { get: (_, type) => (...args) => ({ type, args }) })
+  const answers = {
+    getSettings: { settings: { gateMode: "enforce", model: "example/judge" } },
+    getModelMap: { roles: {}, bindingRefs: {}, workerVariants: {}, bindings: {} },
+    getDiagnostics: { version: "3.6.3", logs: [] },
+    listModels: { models: [], warnings: [] },
+    getDefaultAgent: { value: "router", configPath: "", available: [] },
+  }
+  const server = {
+    RpcAsync: async (_, method) => {
+      calls.push(method)
+      const outcome = await handler(method, calls.length)
+      return outcome || { ok: true, json: { output: answers[method] || {} } }
+    },
+    OnEvent: () => ({ Connect() {} }),
+  }
+  const services = { Server: server, Dialog: {}, Toast: { Error: (...args) => toasts.push(args) }, Layout: {} }
+  const ctx = { GetService: (name) => services[name], CreateSignal: () => ({ Fire() {}, Version: () => 1 }), AddSettingsPage: (x) => registrations.page = x, AddSlot: (x) => registrations.slot = x, AddDialog: (x) => registrations.dialog = x }
+  const sandbox = {
+    module: { exports: {} },
+    require: (name) => name === "@opencode/plugin" ? { defineWindow: (fn) => fn } : nodes,
+    setTimeout: (fn) => { timers.push(fn); return timers.length },
+    task: { defer: (fn) => fn() },
+  }
+  vm.runInNewContext(read("plugin/gui/init.js"), sandbox)
+  sandbox.module.exports(ctx)
+  const flush = () => new Promise((resolve) => setImmediate(resolve))
+  await flush()
+  const drive = async (maxRounds = 500) => {
+    let rounds = 0
+    while (timers.length && rounds < maxRounds) {
+      const batch = timers.splice(0)
+      rounds++
+      for (const fn of batch) fn()
+      await flush()
+    }
+    await flush()
+    return rounds
+  }
+  const view = { Memo: (_, __, fn) => fn(), Handler: (fn) => fn }
+  return { registrations, timers, toasts, calls, drive, page: () => registrations.page.render(view) }
+}
+
+test("hotfix RPC 启动期不可用：先失败后成功会重试并正常加载设置", async () => {
+  const h = await rpcRetryHarness((method, n) => n <= 5 ? { ok: false, error: "RPC is unavailable: router-kit-t" } : null)
+  assert.equal(h.calls.length, 5, "首轮并发 5 个 RPC")
+  assert.equal(h.timers.length, 5, "每个不可用 RPC 都应调度一次 500ms 重试")
+  const rounds = await h.drive()
+  assert.equal(rounds, 1, "只重试一轮即可恢复")
+  assert.equal(h.toasts.length, 0, "恢复成功不应弹 toast")
+  assert.equal(h.calls.length, 10)
+  const rendered = JSON.stringify(h.page())
+  assert.ok(rendered.includes("settingsList"), "应渲染设置分区")
+  assert.ok(rendered.includes("运行概况"), "应渲染设置内容")
+  assert.ok(rendered.includes("3.6.3"), "应显示诊断版本")
+  assert.ok(!rendered.includes("RPC is unavailable"), "不应残留错误文案")
+  assert.ok(!rendered.includes("错误："), "不应显示错误节点")
+})
+
+test("hotfix RPC 一直不可用：最多重试 120 次后报错且不无限循环", async () => {
+  const h = await rpcRetryHarness(() => ({ ok: false, error: "RPC is unavailable: router-kit-t" }))
+  assert.equal(h.timers.length, 5)
+  const rounds = await h.drive(500)
+  assert.equal(rounds, 120, "每轮 5 个 RPC 各重试，共 120 轮")
+  assert.equal(h.timers.length, 0, "重试耗尽后不再调度 timer")
+  assert.equal(h.calls.length, 5 * 121, "每个 RPC 1 次首调 + 120 次重试")
+  assert.equal(h.toasts.length, 1, "Promise.all 失败只弹一次 toast")
+  assert.equal(h.toasts[0][0], "Router 操作失败")
+  assert.equal(h.toasts[0][1], "RPC is unavailable: router-kit-t")
+  const rendered = JSON.stringify(h.page())
+  assert.ok(rendered.includes("错误：RPC is unavailable: router-kit-t"))
+})
+
+test("hotfix RPC 重试只针对启动期不可用：抛出的同文本 error 也重试，其它错误立即抛", async () => {
+  const thrown = await rpcRetryHarness((method, n) => {
+    if (n === 1) throw new Error("RPC is unavailable: router-kit-t")
+    return null
+  })
+  await thrown.drive()
+  assert.equal(thrown.toasts.length, 0)
+  assert.equal(thrown.calls.length, 6, "抛错的那个 RPC 重试一次后成功")
+
+  const other = await rpcRetryHarness(() => ({ ok: false, error: "boom: permission denied" }))
+  await other.drive()
+  assert.equal(other.timers.length, 0, "非启动期错误不调度重试")
+  assert.equal(other.calls.length, 5)
+  assert.equal(other.toasts.length, 1)
+  assert.equal(other.toasts[0][1], "boom: permission denied")
 })

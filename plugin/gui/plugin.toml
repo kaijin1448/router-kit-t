@@ -1,6 +1,6 @@
 id = "router-kit-t"
 name = "Router"
-version = "3.6.2"
+version = "3.6.3"
 contract = "1.21"
 description = "Router 设置与会话档位"
 capabilities = ["server-write"]
