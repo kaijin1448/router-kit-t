@@ -100,21 +100,31 @@ after(() => {
   }
 })
 
-test("tunable thresholds: aggressive opt-in defaults and per-variable overrides", () => {
+test("tunable thresholds: fixed defaults, per-variable overrides, and legacy switch ignored", () => {
   const names = ["ROUTER_KIT_T_AGGRESSIVE", "ROUTER_KIT_T_TOOL_TRUNC", "ROUTER_KIT_T_COMPACT_RATIO", "ROUTER_KIT_T_SEGMENT_RATIO", "ROUTER_KIT_T_INHERIT_MAX_CHARS"]
   const old = Object.fromEntries(names.map((name) => [name, process.env[name]]))
   const clear = () => names.forEach((name) => delete process.env[name])
   try {
     clear()
     assert.deepEqual([__configForTest.toolTrunc(), __configForTest.compactRatio(), __configForTest.segmentRatio()], [20_000, 0.7, 0.5])
-    process.env.ROUTER_KIT_T_AGGRESSIVE = "true"
-    assert.deepEqual([__configForTest.toolTrunc(), __configForTest.compactRatio(), __configForTest.segmentRatio()], [8_000, 0.6, 0.45])
+    for (const value of ["true", "1", "on"]) {
+      process.env.ROUTER_KIT_T_AGGRESSIVE = value
+      assert.deepEqual([__configForTest.toolTrunc(), __configForTest.compactRatio(), __configForTest.segmentRatio()], [20_000, 0.7, 0.5], `legacy switch ${value} is ignored`)
+    }
     process.env.ROUTER_KIT_T_TOOL_TRUNC = "12000"
     process.env.ROUTER_KIT_T_COMPACT_RATIO = "0.8"
     process.env.ROUTER_KIT_T_SEGMENT_RATIO = "0.3"
     assert.deepEqual([__configForTest.toolTrunc(), __configForTest.compactRatio(), __configForTest.segmentRatio()], [12_000, 0.8, 0.3])
     process.env.ROUTER_KIT_T_INHERIT_MAX_CHARS = "80"
     assert.equal(__configForTest.segmentRatio(), 0.3, "unrelated inherit override does not alter active config")
+    process.env.ROUTER_KIT_T_TOOL_TRUNC = "invalid"
+    process.env.ROUTER_KIT_T_COMPACT_RATIO = "invalid"
+    process.env.ROUTER_KIT_T_SEGMENT_RATIO = "invalid"
+    assert.deepEqual([__configForTest.toolTrunc(), __configForTest.compactRatio(), __configForTest.segmentRatio()], [20_000, 0.7, 0.5], "invalid values fall back")
+    process.env.ROUTER_KIT_T_TOOL_TRUNC = "0"
+    process.env.ROUTER_KIT_T_COMPACT_RATIO = "0"
+    process.env.ROUTER_KIT_T_SEGMENT_RATIO = "0"
+    assert.deepEqual([__configForTest.toolTrunc(), __configForTest.compactRatio(), __configForTest.segmentRatio()], [0, 0, 0], "zero disables each behavior")
   } finally {
     for (const name of names) {
       if (old[name] === undefined) delete process.env[name]
@@ -6551,32 +6561,34 @@ function freshDiagnostics() {
   writeFileSync(process.env.ROUTER_KIT_T_LOG_FILE, "")
 }
 
-test("aggressive config overrides env; invalid/missing values fall back to env", async () => {
+test("retired context setting: old storage is ignored and not rewritten", async () => {
   const previousAggressive = process.env.ROUTER_KIT_T_AGGRESSIVE
-  const check = async (name, configured, env, expected) => {
-    freshDiagnostics()
-    const settings = { ...GOOD_CONFIG }
-    if (configured !== undefined) settings.aggressive = configured
-    useSettings(settings)
-    if (env === undefined) delete process.env.ROUTER_KIT_T_AGGRESSIVE
-    else process.env.ROUTER_KIT_T_AGGRESSIVE = env
-    await boot() // setup 从 storage 播种 runtimeConfig，aggressiveEnabled 读的就是它
-    assert.equal(__configForTest.aggressiveEnabled(), expected, name)
-  }
   try {
-    await check("true", true, undefined, true)
-    await check("false-env-on", false, "1", false)
-    await check("unset-env-on", undefined, "1", true)
-    await check("unset-env-unset", undefined, undefined, false)
-
-    freshDiagnostics()
-    useSettings({ ...GOOD_CONFIG, aggressive: "true" })
-    process.env.ROUTER_KIT_T_AGGRESSIVE = "1"
-    await boot()
-    assert.equal(__configForTest.aggressiveEnabled(), true, "invalid value is treated as unset")
-    const warnings = warningsMentioning("aggressive=")
-    assert.equal(warnings.length, 1, "non-boolean value emits one warning")
-    assert.match(String(warnings[0].msg), /按未设置处理/)
+    for (const value of [true, false, "true", "invalid", undefined]) {
+      freshDiagnostics()
+      const storedSettings = { ...GOOD_CONFIG }
+      if (value !== undefined) storedSettings.aggressive = value
+      const store = storageMock({ settings: storedSettings })
+      process.env.ROUTER_KIT_T_AGGRESSIVE = "on"
+      const kit = await boot({ storage: store })
+      assert.deepEqual([__configForTest.toolTrunc(), __configForTest.compactRatio(), __configForTest.segmentRatio()], [20_000, 0.7, 0.5])
+      const { definition, handlers } = rpcOf(kit)
+      const settings = (await handlers.getSettings()).settings
+      assert.deepEqual(Object.keys(settings).sort(), SETTINGS_KEYS)
+      assertRpcOutput(definition, "getSettings", await handlers.getSettings())
+      const updated = await handlers.updateSettings({ patch: { model: "next" } })
+      assertRpcOutput(definition, "updateSettings", updated)
+      assert.equal(updated.settings.model, "next")
+      assert.equal(Object.hasOwn(store.map.get("settings.v1").settings, "aggressive"), false, "save does not persist retired key")
+      assert.ok(validateAgainstSchema(definition.methods.updateSettings.input.properties.patch, { aggressive: true }).length, "legacy RPC patch is rejected")
+      assert.deepEqual(validateAgainstSchema(definition.events.state.schema, { settings: updated.settings, savedAt: updated.savedAt }), [], "state event follows the eight-key output contract")
+      await handlers.retryMigration()
+      assert.deepEqual(Object.keys((await handlers.getSettings()).settings).sort(), SETTINGS_KEYS, "reload does not revive retired storage key")
+      const diagnostics = await handlers.getDiagnostics({ limit: 1 })
+      assertRpcOutput(definition, "getDiagnostics", diagnostics)
+      assert.equal(Object.hasOwn(diagnostics, "aggressive"), false)
+      assert.equal(diagnostics.overrides.includes("ROUTER_KIT_T_AGGRESSIVE"), false)
+    }
   } finally {
     if (previousAggressive === undefined) delete process.env.ROUTER_KIT_T_AGGRESSIVE
     else process.env.ROUTER_KIT_T_AGGRESSIVE = previousAggressive
@@ -11613,7 +11625,7 @@ test("gate 兜底：代写跳过（.js）时预检改写成诊断回执，不抛
  * 契约回归：设置页整页报错的来源都在"handler 返回对象 vs rpc.js 声明"的缝隙里。这组用例把
  * rpc.js 的 output schema 当规格，对每个 handler 的真实返回做一次最小 JSON Schema 校验：
  *
- *   storage 为空时 aggressive 是 undefined（契约要 boolean）→ 设置页整页 error
+ *   storage 为空时配置字段必须与 RPC 契约一致
  *   updateDefaultAgent 返回 { value, path }，契约要 { value, configPath } → 保存失败
  *
  * `validateAgainstSchema` 只覆盖 rpc.js 用到的那几个关键字（type / enum / anyOf / required /
@@ -12284,14 +12296,12 @@ test('UX：壳命令报错点名拒绝的段', async () => {
   } finally { process.env.ROUTER_KIT_T_EXEC_MODE = previous }
 })
 
-const SETTINGS_KEYS = ["aggressive", "baseUrl", "gateMode", "keyEnv", "maxParallel", "maxTokens", "model", "timeoutMs", "upstreamMinutes"]
+const SETTINGS_KEYS = ["baseUrl", "gateMode", "keyEnv", "maxParallel", "maxTokens", "model", "timeoutMs", "upstreamMinutes"]
 
-test("契约：storage 为空时 normalizeConfig 九字段齐全，aggressive 是布尔", () => {
+test("契约：storage 为空时 normalizeConfig 八字段齐全", () => {
   __resetConfigForTest()
   const cfg = __configForTest.normalizeConfig(null)
   assert.deepEqual(Object.keys(cfg).sort(), SETTINGS_KEYS)
-  assert.equal(typeof cfg.aggressive, "boolean", "缺键不能再漏成 undefined")
-  assert.equal(cfg.aggressive, false)
   assert.equal(typeof cfg.baseUrl, "string")
   assert.equal(typeof cfg.model, "string")
   assert.equal(typeof cfg.keyEnv, "string")
@@ -12304,13 +12314,12 @@ test("契约：storage 为空时 normalizeConfig 九字段齐全，aggressive �
   assert.equal(cfg.maxParallel, null, "未设置就是 null（契约 anyOf number|null）")
 })
 
-test("契约：storage 为空时 getSettings 输出合规（aggressive 是布尔，不是 undefined）", async () => {
+test("契约：storage 为空时 getSettings 输出八字段合规", async () => {
   const kit = await boot({ settings: null })
   const { definition, handlers } = rpcOf(kit)
   const out = await handlers.getSettings({})
   assertRpcOutput(definition, "getSettings", out)
   assert.deepEqual(Object.keys(out.settings).sort(), SETTINGS_KEYS)
-  assert.equal(typeof out.settings.aggressive, "boolean")
   assert.equal(out.schemaVersion, 1)
   assert.equal(["done", "unknown", "skipped", "failed"].includes(out.migration.status), true)
   assert.equal(typeof out.savedAt, "number")
@@ -12338,7 +12347,7 @@ test("契约：updateDefaultAgent 输出恰好是 value + configPath（就是设
   }
 })
 
-test("契约：updateSettings 输出合规，逐字段保存不受必填约束，且未写的 aggressive 不落盘", async () => {
+test("契约：updateSettings 输出八字段合规，逐字段保存不受必填约束", async () => {
   const kit = await boot({ settings: null })
   const { definition, handlers } = rpcOf(kit)
   // 设置页每次只传改动的字段（gui.jsx 的 save({ timeoutMs })），patch 侧不能有必填。
@@ -12348,11 +12357,7 @@ test("契约：updateSettings 输出合规，逐字段保存不受必填约束�
   assert.equal(typeof out.savedAt, "number")
   assert.deepEqual(Object.keys(out.settings).sort(), SETTINGS_KEYS)
   const stored = await kit.storage.get("settings.v1")
-  assert.equal(
-    Object.prototype.hasOwnProperty.call(stored.settings, "aggressive"),
-    false,
-    "没写过 aggressive 就不该落盘：写死 false 会让 ROUTER_KIT_T_AGGRESSIVE 永久失效",
-  )
+  assert.deepEqual(Object.keys(stored.settings).sort(), SETTINGS_KEYS)
 })
 
 test("RPC 输出：其余方法逐个对齐 declared schema，缺键/多键/类型不符都会红", async () => {

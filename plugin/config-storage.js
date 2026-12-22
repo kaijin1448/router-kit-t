@@ -59,7 +59,7 @@ export async function initConfigFromStorage(ctx, deps) {
     const existing = await store.get("settings.v1")
     if (existing?.settings) {
       const cfg = normalizeConfig(existing.settings, "storage")
-      log(`[config] source=storage model=${JSON.stringify(cfg.model ?? "")} timeoutMs=${cfg.timeoutMs} maxParallel=${cfg.maxParallel} aggressive=${cfg.aggressive}`)
+      log(`[config] source=storage model=${JSON.stringify(cfg.model ?? "")} timeoutMs=${cfg.timeoutMs} maxParallel=${cfg.maxParallel}`)
       return cfg
     }
     log("[config] source=default（storage 为空，使用内置默认值）")

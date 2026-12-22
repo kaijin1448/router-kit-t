@@ -42,7 +42,7 @@
  * the switch keeps the old behaviour reachable without a redeploy.
  */
 
-const VERSION = "3.6.5"
+const VERSION = "3.6.6"
 
 /**
  * Env:
@@ -640,7 +640,7 @@ export function __resetWarnOnceForTest() {
  * API key 从不写进 storage 的字段里 —— 这里只存那个装 key 的环境变量名。
  * ------------------------------------------------------------------------------------------- */
 /** settings.v1 的 `settings` 允许携带的键；其余键只报告并丢弃。 */
-const CONFIG_KEYS = new Set(["baseUrl", "model", "keyEnv", "timeoutMs", "gateMode", "upstreamMinutes", "maxTokens", "maxParallel", "aggressive"])
+const CONFIG_KEYS = new Set(["baseUrl", "model", "keyEnv", "timeoutMs", "gateMode", "upstreamMinutes", "maxTokens", "maxParallel"])
 /** 判官输出预算：默认 256。原值 64 会把配额全花在推理上——实测 completion 64 / reasoning 64、
  *  finish_reason "length"、content 为空，判定全部解析失败后静默回落。 */
 const MAX_TOKENS_DEFAULT = 256
@@ -858,23 +858,9 @@ function normalizeConfig(raw, sourcePath = null) {
     }
   }
 
-  // aggressive 归一后必须是布尔：rpc.js 把 settings.aggressive 声明成必填 boolean，契约里没有
-  // "缺键"这一态（宿主校验会抛 Expected boolean）。缺键 / 非布尔一律落成 false。
-  // 但"没写这个键"和"写了 false"对 aggressiveEnabled() 不是一回事——前者要交给
-  // ROUTER_KIT_T_AGGRESSIVE 决定。显式性另记在 __aggressiveExplicit 里，不塞进返回值（settings
-  // 的 schema 是 additionalProperties:false，多一个键就整页报错）。
-  let aggressive = false
-  if (has("aggressive")) {
-    if (typeof raw.aggressive === "boolean") aggressive = raw.aggressive
-    else
-      issues.push([
-        `aggressive:${sourcePath ?? ""}`,
-        `${where}: aggressive=${describeValue(raw.aggressive)} 不是布尔值，按未设置处理`,
-      ])
-  }
-
   if (isObject) {
     for (const key of Object.keys(raw)) {
+      if (sourcePath === "storage" && key === "aggressive") continue
       if (CONFIG_KEYS.has(key)) continue
       if (key === DEPRECATED_KEY_SLICE) {
         // 旧字段不做反推：它填的是"上限"，upstream 填的是"单任务时长预算"，两者不同源。命中只告警。
@@ -895,13 +881,8 @@ function normalizeConfig(raw, sourcePath = null) {
   // disk even with ROUTER_KIT_T_LOG off and is stated once per field per process.
   for (const [key, text] of issues) warnOnce(key, text)
 
-  const normalized = { baseUrl, model, keyEnv, timeoutMs, gateMode, upstreamMinutes, maxTokens, maxParallel, aggressive }
-  if (typeof raw?.aggressive === "boolean") __aggressiveExplicit.add(normalized)
-  return normalized
+  return { baseUrl, model, keyEnv, timeoutMs, gateMode, upstreamMinutes, maxTokens, maxParallel }
 }
-
-/** 哪些归一化结果是"配置里显式写了 aggressive"的那一份；其余一律按未设置处理（env 说了算）。 */
-const __aggressiveExplicit = new WeakSet()
 
 let runtimeConfig = null // settings.v1 载入的配置；null = 还没载入，用内置默认值
 let runtimeRoleMap = null // models.v1 载入的 roles；null = 还没载入，角色表为空
@@ -3598,23 +3579,15 @@ const segmentedSessions = new Set()
 const segmentCheckingSessions = new Set()
 
 function segmentRatio() {
-  const raw = String(process.env.ROUTER_KIT_T_SEGMENT_RATIO ?? (aggressiveEnabled() ? "0.45" : "0.5")).trim()
+  const raw = String(process.env.ROUTER_KIT_T_SEGMENT_RATIO ?? "0.5").trim()
   const value = Number(raw)
   return Number.isFinite(value) && value >= 0 ? value : 0.5
 }
 
 function compactRatio() {
-  const raw = String(process.env.ROUTER_KIT_T_COMPACT_RATIO ?? (aggressiveEnabled() ? "0.6" : "0.7")).trim()
+  const raw = String(process.env.ROUTER_KIT_T_COMPACT_RATIO ?? "0.7").trim()
   const value = Number(raw)
   return Number.isFinite(value) && value >= 0 ? value : 0.7
-}
-
-function aggressiveEnabled() {
-  const configured = loadConfig()
-  // 配置里显式写了就听配置（false 也是态度）；没写才由 ROUTER_KIT_T_AGGRESSIVE 决定。
-  // normalizeConfig 为 RPC 契约把"没写"折成 false，所以这里靠 WeakSet 区分"没写"与"写了 false"。
-  if (__aggressiveExplicit.has(configured)) return configured.aggressive
-  return /^(?:1|true|on)$/i.test(String(process.env.ROUTER_KIT_T_AGGRESSIVE ?? "").trim())
 }
 
 function sessionTokenCount(session) {
@@ -9788,7 +9761,6 @@ export const __configForTest = Object.freeze({
   toolTrunc: toolResultLimit,
   compactRatio,
   segmentRatio,
-  aggressiveEnabled,
   normalizeConfig,
 })
 
@@ -11444,7 +11416,7 @@ const TOOL_TRUNC_DEFAULT = 20_000
 
 function toolResultLimit() {
   const raw = String(process.env.ROUTER_KIT_T_TOOL_TRUNC ?? "").trim()
-  if (raw === "") return aggressiveEnabled() ? 8_000 : TOOL_TRUNC_DEFAULT
+  if (raw === "") return TOOL_TRUNC_DEFAULT
   const value = Number(raw)
   return Number.isSafeInteger(value) && value >= 0 ? value : TOOL_TRUNC_DEFAULT
 }
@@ -11683,16 +11655,8 @@ const __pluginDefinition = {
       updateSettings: ({ patch }) => commitConfig(async () => {
         const stored = await ctx.storage.get('settings.v1')
         const current = stored?.settings ? normalizeConfig(stored.settings,'storage') : loadConfig()
-        // "没写 aggressive"要穿过 storage：normalizeConfig 为契约把缺键折成 false，直接合并会把这份
-        // false 落盘，此后 ROUTER_KIT_T_AGGRESSIVE 就再也生效不了。patch 没提它、当前也不是显式值
-        // 时把键摘掉，让归一化仍按"未设置"判；落盘前对同一件事再摘一次。
-        const merged = { ...current, ...(patch ?? {}) }
-        const patchSetsAggressive = Object.prototype.hasOwnProperty.call(patch ?? {}, "aggressive")
-        if (!patchSetsAggressive && !__aggressiveExplicit.has(current)) delete merged.aggressive
-        const next = normalizeConfig(merged, "rpc")
-        const persisted = { ...next }
-        if (!__aggressiveExplicit.has(next)) delete persisted.aggressive
-        await ctx.storage.set("settings.v1", { schemaVersion: 1, settings: persisted, importedAt: Date.now() })
+        const next = normalizeConfig({ ...current, ...(patch ?? {}) }, "rpc")
+        await ctx.storage.set("settings.v1", { schemaVersion: 1, settings: next, importedAt: Date.now() })
         runtimeConfig = next
         const savedAt = Date.now()
         __settingsSavedAt = savedAt
@@ -11745,10 +11709,9 @@ const __pluginDefinition = {
         const snapshot = latestDecision
         const result = {
           version:VERSION, logPath:logPath(),judgeLogPath:judgeLogDisabled() ? '已关闭' : judgeLogPath(),
-          gate:process.env.ROUTER_KIT_T_GATE?.trim()==='0'?'off':gateModeNow(),parallel:maxParallel(),aggressive:aggressiveEnabled(),
-          overrides:['GATE','GATE_MODE','MAX_PARALLEL','AGGRESSIVE','AGENT_MODELS'].filter(k=>{
+          gate:process.env.ROUTER_KIT_T_GATE?.trim()==='0'?'off':gateModeNow(),parallel:maxParallel(),
+          overrides:['GATE','GATE_MODE','MAX_PARALLEL','AGENT_MODELS'].filter(k=>{
             if(k==='MAX_PARALLEL' && loadConfig().maxParallel!==null) return false
-            if(k==='AGGRESSIVE' && __aggressiveExplicit.has(loadConfig())) return false
             if(k==='AGENT_MODELS'||k==='GATE') return process.env['ROUTER_KIT_T_'+k]?.trim()==='0'
             return true
           }).map(k=>'ROUTER_KIT_T_'+k).filter(k=>process.env[k]!==undefined),

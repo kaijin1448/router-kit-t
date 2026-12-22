@@ -10,7 +10,6 @@ const settingsProperties = {
   upstreamMinutes: { type: "number" },
   maxTokens: { type: "number" },
   maxParallel: { anyOf: [{ type: "number" }, { type: "null" }] },
-  aggressive: { type: "boolean" },
 }
 
 const settingsSchema = {
@@ -20,7 +19,7 @@ const settingsSchema = {
 }
 
 /**
- * 输出侧的 settings：`normalizeConfig` 恒返回这九个键，契约就把它们写成必填。
+ * 输出侧的 settings：`normalizeConfig` 恒返回这八个键，契约就把它们写成必填。
  * patch 侧不能带 required —— GUI 每次只传改动的字段（`save({ timeoutMs })`），
  * 给 patch 加必填会让逐字段保存整条失败。所以两份分开：输入宽、输出严。
  */
@@ -36,7 +35,6 @@ const settingsOutputSchema = {
     "upstreamMinutes",
     "maxTokens",
     "maxParallel",
-    "aggressive",
   ],
   additionalProperties: false,
 }
@@ -263,7 +261,6 @@ export const RouterKitRpc = Rpc.define({
           gate: string,
           parallel: number,
           overrides: array(string),
-          aggressive: { type: "boolean" },
           lastDecision: lastDecisionSchema,
           logs: { type: "array", items: logEntrySchema },
           migration: migrationSchema,

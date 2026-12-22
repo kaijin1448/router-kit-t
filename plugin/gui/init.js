@@ -221,7 +221,6 @@ module.exports = plugin.defineWindow((ctx) => {
           row("gate", "派活规则", "执行规则或仅观察。", select("gateMode", [["enforce", "执行"], ["observe", "观察"]])),
           row("timeout", "判官请求超时", "超时沿用上一档，首次为 medium。", select("timeoutMs", [5000, 10000, 15000, 30000, 60000].map((n) => [n, `${n} 毫秒`]), Number)),
           row("tokens", "判官最大输出 Token", "限制判官响应长度。", select("maxTokens", [256, 512, 1024, 2048].map((n) => [n, String(n)]), Number)),
-          row("aggressive", "激进上下文策略", `当前：${s.aggressive ? "开启" : "关闭"}`, ui.switch({ checked: !!s.aggressive, onChange: view.Handler((e) => save({ aggressive: e.checked })) })),
           row("overrides", "环境设置覆盖", (d.overrides || []).join("、") || "无覆盖"),
           row("decision", "服务器最近一次判定", d.lastDecision ? `${SOURCE_LABEL[d.lastDecision.source] || d.lastDecision.source || "判定"} · ${d.lastDecision.tier}${d.lastDecision.at ? ` · ${new Date(d.lastDecision.at).toLocaleTimeString()}` : ""}` : "尚无判定记录"),
           row("logs-path", "本机日志", `日志：${d.logPath || "未知"} · 判官日志：${d.judgeLogPath || "未知"}。判官日志可能含请求原文。`),

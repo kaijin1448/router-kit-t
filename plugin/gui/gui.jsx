@@ -258,7 +258,6 @@ export default Plugin.define({
             version: data.version,
             gate: data.gate,
             parallel: data.parallel,
-            aggressive: data.aggressive,
             overrides: data.overrides,
             events: data.logs.map(({ time, level, event }) => ({ time, level, event })),
           },
@@ -482,19 +481,6 @@ export default Plugin.define({
               </ui.SettingsRow>
               <ui.SettingsRow title="判官最大输出 Token" description={status("tokens")}>
                 {numeric("maxTokens", [256, 384, 518, 768, 1024, 2048], "", "tokens")}
-              </ui.SettingsRow>
-              <ui.SettingsRow
-                title="激进上下文策略"
-                description={
-                  status("aggressive") || `实际 ${diag()?.aggressive ? "启用" : "关闭"}。调整压缩与续段阈值。`
-                }
-              >
-                <ui.Switch
-                  {...busyProps()}
-                  label="激进上下文策略"
-                  checked={cfg().aggressive}
-                  onChange={(v) => void save("aggressive", { aggressive: v })}
-                />
               </ui.SettingsRow>
               <ui.SettingsRow
                 title="环境设置覆盖"

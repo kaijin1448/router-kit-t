@@ -1,6 +1,6 @@
 # router-kit-t
 
-给 OpenCode 2.x 用的档位路由与编排插件包（当前版本 3.6.5）。
+给 OpenCode 2.x 用的档位路由与编排插件包（当前版本 3.6.6）。
 
 ## 快速开始
 
@@ -102,16 +102,18 @@ node ./bin/verify.mjs
 | 运行概况 | 版本、默认 Agent、示例与刷新 | 默认 Agent 写入全局配置文件，改前确认并备份 |
 | 推理档位 | 模型清单、判官模型与连接测试 | 未固定时跟随会话，手动选档跳过判官 |
 | 任务编排 | 角色主模型、worker 档位、并行数与单任务预算 | 默认并行 4，上游预算 20 分钟，单片最多声明 12 分钟 |
-| 高级与诊断 | 派活规则、请求超时、最大输出、激进上下文策略、环境设置、日志与诊断 | 默认判官超时 8 秒，输出 256 token；observe 只观察派活规则 |
+| 高级与诊断 | 派活规则、请求超时、最大输出、环境设置、日志与诊断 | 默认判官超时 8 秒，输出 256 token；observe 只观察派活规则 |
 
 插件设置使用 `ctx.storage` 的两个键。默认 Agent 单独修改全局 `opencode.jsonc` 或 `.json`。
 
 | 键 | 内容 |
 | --- | --- |
-| `settings.v1` | 判官与判定参数（模型、超时、并行数、判定门、上游窗口、最大 token、激进判定、gateMode） |
+| `settings.v1` | 判官与判定参数（模型、超时、并行数、判定门、上游窗口、最大 token、gateMode） |
 | `models.v1` | `roles` 每个角色一个主模型（空 / `inherit` 表示跟随会话），以及独立 `workerVariants` |
 
 storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并行 4、上游 20 分钟、最大 256 token）。在「设置 → Router」里改，保存成功后使用新配置。默认 Agent 影响新会话，已有在途任务按原请求核对。
+
+上下文默认值为工具输出截断 20,000 字符、子会话压缩阈值 0.7、子会话续段阈值 0.5；可分别用 `ROUTER_KIT_T_TOOL_TRUNC`、`ROUTER_KIT_T_COMPACT_RATIO`、`ROUTER_KIT_T_SEGMENT_RATIO` 覆盖，设为 `0` 可关闭对应行为。非法值回退默认值。
 
 **数据目录**：`~/.config/opencode/router-kit-t/data/`，可选，只有放 `variants.json`（档位覆盖）时才有内容。删掉它不影响运行。`%LOCALAPPDATA%\router-kit-t\ui.json` 的 `data_dir` 可改这个位置。
 
