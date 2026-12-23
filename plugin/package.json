@@ -1,6 +1,6 @@
 {
   "name": "router-kit-t",
-  "version": "3.6.7",
+  "version": "3.6.8",
   "type": "module",
   "exports": {
     ".": "./router-kit-t.js",

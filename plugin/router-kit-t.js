@@ -42,7 +42,7 @@
  * the switch keeps the old behaviour reachable without a redeploy.
  */
 
-const VERSION = "3.6.7"
+const VERSION = "3.6.8"
 
 /**
  * Env:
@@ -2059,14 +2059,37 @@ export async function bindAgentModels(ctx, reason = "manual", retryToken = null,
         }
       }
     }
-    // Reuse only a registration that already confirmed every target and still describes the same
-    // configuration/targets. Any other attempt releases the old registration and registers a fresh
-    // transform, so a registry rebuilt after an empty start replays the targets instead of retaining
-    // a stale callback (and repeated unchanged dispatches still leave exactly one transform).
+    // Reuse only a registration whose confirmed targets are still present in the registry with the
+    // exact model we wrote. A host that rebuilt its registry can drop the model while the old
+    // transform is never replayed, so confirmation metadata alone is not proof: re-read the
+    // registry first. Any missing/mismatched role releases the old registration and registers a
+    // fresh transform (the following list read replays it), so repeated unchanged dispatches
+    // still leave exactly one transform.
+    let reused = false
     const confirmedBefore = Boolean(binding && typeof ctx.agent.list === 'function' && binding.confirmed === true && binding.targetSignature === targetSignature)
     if (confirmedBefore) {
+      const listed = await withTimeout(Promise.resolve().then(() => ctx.agent.list()), 5000, 'agent registry read')
+      const entries = Array.isArray(listed) ? listed : (listed?.data ?? [])
+      const current = new Map()
+      for (const entry of Array.isArray(entries) ? entries : []) {
+        for (const id of registryIDs(entry)) {
+          if (!current.has(id)) current.set(id, oldModelRef(entry))
+        }
+      }
+      reused = [...targets.entries()].every(([role, target]) => current.get(role) === target.ref)
+      if (!reused) {
+        const lost = [...targets.entries()]
+          .filter(([role, target]) => current.get(role) !== target.ref)
+          .map(([role, target]) => `${role}=${current.get(role) || "(none)"}!=${target.ref}`)
+        log(`agent models: registry lost ${lost.join(",")} -- re-registering transform (${reason})`)
+      }
+    }
+    if (reused) {
       binding.state = state
-      binding.confirmedSignature = undefined
+      for (const [role, target] of targets.entries()) {
+        agentBoundRefs.set(role, target.ref)
+        state.seen.add(role)
+      }
     } else {
       if (binding) releaseAgentBinding(ctx, binding)
       binding = { state, targetSignature, confirmed: false, released: false, registration: null }
@@ -2078,19 +2101,16 @@ export async function bindAgentModels(ctx, reason = "manual", retryToken = null,
         if (agentBindingTransforms.get(ctx) === binding) agentBindingTransforms.delete(ctx)
         throw error
       })
-      binding.confirmedSignature = undefined
+      try {
+        await withTimeout(binding.registered, 5000, 'agent transform registration')
+      } catch (error) {
+        throw error
+      }
+      // OpenCode 2.x 在下次读取注册表时才回放 transform，注册成功不等于已写入。
+      if (typeof ctx.agent.list === 'function') await withTimeout(Promise.resolve().then(() => ctx.agent.list()), 5000, 'agent registry read')
     }
-    try {
-      await withTimeout(binding.registered, 5000, 'agent transform registration')
-    } catch (error) {
-      throw error
-    }
-
-    // OpenCode 2.x 在下次读取注册表时才回放 transform，注册成功不等于已写入。
-    if (typeof ctx.agent.list === 'function') await withTimeout(Promise.resolve().then(() => ctx.agent.list()), 5000, 'agent registry read')
-    let missing = [...targets.keys()].filter(role => !state.seen.has(role))
-    if (confirmedBefore && !state.applied) missing = [] // host did not replay a still-confirmed registration
-    else binding.confirmed = missing.length === 0
+    const missing = [...targets.keys()].filter(role => !state.seen.has(role))
+    binding.confirmed = missing.length === 0
     for (const role of missing) {
       log(`agent models: role=${role} new=${targets.get(role).ref} skipped (agent not in the registry yet)`)
     }
@@ -10432,19 +10452,11 @@ function subagentWrapDefinition(original, ctx) {
           if (revision !== roleConfigRevision || !stored?.roles || typeof stored.roles !== 'object') return
           const signature = value => JSON.stringify(value?.roles ?? {})
           const storedSignature = signature(stored)
-          if (storedSignature === signature(roleConfig) && agentBindingTransforms.get(ctx)?.confirmedSignature === storedSignature) {
-            observeModelSelection(ctx, String(callCtx?.sessionID ?? ''), input.agent)
-            return
-          }
           const previous = roleConfig
           if (storedSignature !== signature(roleConfig)) installRoleConfig(stored)
           const installedRevision = roleConfigRevision
           const result = await bindAgentModels(ctx, 'dispatch refresh', null, String(callCtx?.sessionID ?? ''), input.agent)
           if (result === undefined && roleConfigRevision === installedRevision && previous !== roleConfig) installRoleConfig(previous)
-          else if (result?.length === 0 && roleConfigRevision === installedRevision) {
-            const binding = agentBindingTransforms.get(ctx)
-            if (binding) binding.confirmedSignature = storedSignature
-          }
         } catch (error) {
           log(`agent models: dispatch refresh failed (${message(error)})`)
         }

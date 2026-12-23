@@ -12139,6 +12139,70 @@ test('跨实例注册表读取失败后下一次派发重试绑定', async () =>
   assert.equal(transforms.length, 1, 'retry replaces the stale transform instead of stacking it')
 })
 
+test('回归：注册表重建丢失 model 且不重放旧 transform，dispatch 自愈且不累积 transform', async () => {
+  __resetForTest()
+  const store = storageMock({ roles: { 'rt-builder': 'p/main' } })
+  const pluginB = (await import('../plugin/router-kit-t.js?rebuild-binding')).default
+  const docs = new Map([['rt-builder', { id: 'rt-builder', name: 'rt-builder', model: undefined }]])
+  const transforms = []
+  const pending = []
+  const update = (id, change) => {
+    const doc = docs.get(id)
+    if (!doc) throw new Error(`unknown agent ${id}`)
+    change(doc)
+  }
+  const agent = {
+    transform: async fn => {
+      const entry = { fn, disposed: false }
+      transforms.push(entry)
+      pending.push(fn)
+      return {
+        dispose: async () => {
+          if (entry.disposed) return
+          entry.disposed = true
+          for (const list of [transforms, pending]) {
+            const index = list.findIndex(row => row === entry || row === fn)
+            if (index >= 0) list.splice(index, 1)
+          }
+        },
+      }
+    },
+    // 已消费的旧回调不会被重放；只有新注册的 transform 在下一次 list 里回放。
+    list: async () => {
+      for (const fn of pending.splice(0)) fn({ list: () => [...docs.values()], update })
+      return { data: [...docs.values()] }
+    },
+  }
+  const original = {
+    name: 'subagent',
+    options: { codemode: false },
+    input: {},
+    execute: async () => ({ content: ['spawned'] }),
+  }
+  const kit = await boot({
+    plugin: pluginB,
+    storage: store,
+    roles: { 'rt-builder': 'p/main' },
+    agent,
+    models: [catalogModel('main', 'p')],
+    builtinTools: { subagent: original },
+  })
+  assert.deepEqual(docs.get('rt-builder').model, { providerID: 'p', id: 'main' })
+  assert.equal(transforms.length, 1)
+  const tool = kit.tool('subagent')
+  const callCtx = { agent: 'rt-scout', sessionID: 'parent' }
+  // 宿主重建注册表：model 丢失，旧 transform 已消费、不再重放。
+  docs.set('rt-builder', { id: 'rt-builder', name: 'rt-builder', model: undefined })
+  await tool.execute({ agent: 'rt-builder', prompt: 'work' }, callCtx)
+  assert.deepEqual(docs.get('rt-builder').model, { providerID: 'p', id: 'main' }, 'dispatch 后模型恢复')
+  assert.equal(transforms.length, 1, '旧 transform 被释放，只留一个')
+  assert.equal(transforms.filter(entry => entry.disposed).length, 0)
+  docs.set('rt-builder', { id: 'rt-builder', name: 'rt-builder', model: undefined })
+  await tool.execute({ agent: 'rt-builder', prompt: 'work again' }, callCtx)
+  assert.deepEqual(docs.get('rt-builder').model, { providerID: 'p', id: 'main' }, '再次重建仍自愈')
+  assert.equal(transforms.length, 1, '重复重建不累积 transform')
+})
+
 test('注册表读取和注册挂起有界，重试不累积 transform', async () => {
   const mod = await import('../plugin/router-kit-t.js?binding-timeouts')
   await boot({ plugin: mod.default, roles: { 'rt-builder': 'p/old' }, models: [catalogModel('old', 'p')] })
