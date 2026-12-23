@@ -36,7 +36,9 @@ export function classifyFailure(tool, error, evidence = {}) {
       /: Failed to find (expected lines|context|an expected blank line|\d+ consecutive blank lines)/i.test(
         text,
       )) ||
-    (tool === "edit" && /未命中|多处|oldString not found|multiple matches/i.test(text))
+    (tool === "edit" &&
+      (/未命中|多处|oldString not found|multiple matches/i.test(text) ||
+        /^oldString 命中 (?:[2-9]|[1-9]\d+) 处(?:，|$)/.test(text)))
   )
     return result("context", "none", "修改未匹配当前内容", "重新读取相关段落，使用完整且唯一的上下文")
   if (

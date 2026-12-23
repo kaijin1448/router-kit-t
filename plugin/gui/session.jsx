@@ -226,7 +226,16 @@ export function registerSession(ctx) {
                 </p>
               )}
             </For>
-            <For each={(snapshot()?.issues || []).slice(0, 2)}>{(issue) => <p>{issue.title || "提醒"}</p>}</For>
+            <For each={(snapshot()?.issues || []).slice(0, 2)}>
+              {(issue) => (
+                <div style={{ "margin-top": "10px", "white-space": "normal" }}>
+                  <strong>{issue.title || "提醒"}</strong>
+                  <Show when={issue.action?.trim()}>
+                    {(action) => <div style={{ opacity: 0.8 }}>建议：{action()}</div>}
+                  </Show>
+                </div>
+              )}
+            </For>
           </div>
         </ui.Dialog>
       ))

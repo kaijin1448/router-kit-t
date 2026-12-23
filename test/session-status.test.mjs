@@ -25,8 +25,18 @@ test("补丁成功只关联同一轮同一修改意图，不能把同名文件�
   assert.equal(api.snapshot("s").issues[0].recoveredBy, "retry")
 })
 
+test("edit 的命中次数不是 HTTP 状态码", () => {
+  for (const count of [429, 2, 10, 100]) {
+    const message = `oldString 命中 ${count} 处，加长上下文或带上前后各一行使其唯一。`
+    const { kind, effect } = classifyFailure("edit", message)
+    assert.deepEqual([kind, effect], ["context", "none"], message)
+  }
+  assert.equal(classifyFailure("edit", "oldString 命中 1 处").kind, "unknown")
+})
+
 test("红卡：阶段决定副作用，不能按关键字盲目重试", () => {
   for (const [tool, message, kind, effect] of [
+    ["edit", "HTTP 429 Too Many Requests", "service", "unknown"],
     ["patch", "patch verification failed: Failed to find expected lines in doc.md:\n点击", "context", "none"],
     ["patch", "patch verification failed: Invalid hunk at line 3", "format", "none"],
     ["patch", "Failed to write b.js. Completed before failure: a.js", "partial", "partial"],
