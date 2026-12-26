@@ -61,12 +61,12 @@ permissions:
 
 | 职责 | worker |
 | --- | --- |
-| 只读定位、调用链与外部文档/API/issue/版本查证 | `rt-scout` |
+| 只读定位、调用链与外部文档/API/issue/版本查证 | `rt-builder` |
 | 只读根因、取舍、报错定性、第二意见与可执行方案 | `rt-advisor` |
 | 所有需写盘或跑命令的执行 | `rt-builder` |
 | 独立验收 | `rt-verifier` |
 
-`rt-advisor`、`rt-scout` 只读；`rt-builder` 执行；`rt-verifier` 独立验收。子代理只派 `rt-*`。模型由安装配置决定，不在 front-matter 指定 `model`。`webfetch` 只读已知 URL；检索或 browser 工作优先派 worker。
+`rt-advisor` 只读判断；`rt-builder` 承担只读定位/检索与执行；`rt-verifier` 独立验收。子代理只派 `rt-*`。模型由安装配置决定，不在 front-matter 指定 `model`。`webfetch` 只读已知 URL；检索或 browser 工作优先派 worker。
 
 ## 验证
 

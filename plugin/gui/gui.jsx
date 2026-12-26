@@ -6,7 +6,6 @@ import { registerSession, describeDecision } from "./session.jsx"
 const ROLES = [
   ["router", "主对话", "对话与任务调度"],
   ["rt-advisor", "顾问", "方案、根因和取舍"],
-  ["rt-scout", "侦察", "只读定位与资料查证"],
   ["rt-builder", "执行", "修改文件和运行命令"],
   ["rt-verifier", "验收", "独立核对结果"],
 ]
@@ -22,7 +21,7 @@ function groupWorkers(state) {
   }
   const providerGroups = () => {
     const groups = new Map()
-    for (const id of ["rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]) {
+    for (const id of ["rt-advisor", "rt-builder", "rt-verifier"]) {
       const primary = state.map.roles?.[id]?.primary
       const ref = splitRef(primary)
       if (!ref) continue

@@ -75,7 +75,7 @@ module.exports = plugin.defineWindow((ctx) => {
     const chosen = await dialog.SelectAsync({ title, value: current || "__none__", placeholder: "搜索模型", options })
     return chosen == null ? undefined : chosen === "__none__" ? "" : chosen
   }
-  const roleNames = { router: "主对话", "rt-advisor": "顾问", "rt-scout": "侦察", "rt-builder": "执行", "rt-verifier": "验收" }
+  const roleNames = { router: "主对话", "rt-advisor": "顾问", "rt-builder": "执行", "rt-verifier": "验收" }
   const splitRef = (ref) => {
     if (typeof ref !== "string") return
     const slash = ref.indexOf("/")
@@ -85,7 +85,7 @@ module.exports = plugin.defineWindow((ctx) => {
   }
   const providerGroups = () => {
     const groups = new Map()
-    for (const id of ["rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]) {
+    for (const id of ["rt-advisor", "rt-builder", "rt-verifier"]) {
       const primary = state.map.roles?.[id]?.primary
       const ref = splitRef(primary)
       if (!ref) continue
@@ -264,7 +264,7 @@ module.exports = plugin.defineWindow((ctx) => {
         })),
         ]))
         const roles = []
-        for (const id of new Set([...Object.keys(roleNames), ...Object.keys(state.map.roles || {})])) {
+        for (const id of Object.keys(roleNames)) {
           const savedPrimary = state.map.roles?.[id]?.primary || ""
           const primary = savedPrimary.toLowerCase() === "inherit" ? "" : savedPrimary
           const controls = [small(primary || "跟随主对话", async () => {

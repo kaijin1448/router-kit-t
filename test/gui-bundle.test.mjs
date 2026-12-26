@@ -189,12 +189,12 @@ test("P2-window Solid 使用与已行为验证的入口相同的任务投影", (
 
 test("Psychoscript 清单、导出、注册和 RPC", async () => {
   const manifest = read("plugin/gui/plugin.toml")
-  for (const line of ['id = "router-kit-t"', 'name = "Router"', 'version = "3.6.9"', 'contract = "1.21"', 'capabilities = ["server-write"]']) assert.ok(manifest.includes(line))
+  for (const line of ['id = "router-kit-t"', 'name = "Router"', 'version = "3.7.0"', 'contract = "1.21"', 'capabilities = ["server-write"]']) assert.ok(manifest.includes(line))
   assert.equal(JSON.parse(read("package.json")).exports["./gui-experimental"], "./plugin/gui/plugin.toml")
   assert.equal(JSON.parse(read("plugin/package.json")).exports["./gui-experimental"], "./gui/plugin.toml")
   const registrations = {}, calls = []
   const nodes = new Proxy({}, { get: (_, type) => (...args) => ({ type, args }) })
-  const answers = { getSettings: { settings: { gateMode: "enforce", model: "example/judge" } }, getModelMap: { roles: { worker: { primary: "example/worker" } } }, getDiagnostics: { version: "3.6.9", logs: [] }, listModels: { models: [{ source: "runtime" }, { source: "config" }], warnings: ["模型警告"] }, getDefaultAgent: {}, getSessionStatus: { decision: { tier: "T2" }, tasks: [], notices: [], issues: [], ledger: "示例账本" } }
+  const answers = { getSettings: { settings: { gateMode: "enforce", model: "example/judge" } }, getModelMap: { roles: { "rt-builder": { primary: "example/worker" } } }, getDiagnostics: { version: "3.7.0", logs: [] }, listModels: { models: [{ source: "runtime" }, { source: "config" }], warnings: ["模型警告"] }, getDefaultAgent: {}, getSessionStatus: { decision: { tier: "T2" }, tasks: [], notices: [], issues: [], ledger: "示例账本" } }
   answers.getSessionStatus = { decision: { tier: "T2", source: "judge", ms: 1200, why: "隐藏原因" }, tasks: [...Array.from({ length: 30 }, (_, i) => ({ label: `历史${i}`, state: "账本已完成", progress: "/secret/历史路径" })), ...Array.from({ length: 6 }, (_, i) => ({ label: `活跃${i}`, state: "执行中", childID: `c${i}`, progress: "/secret/进度路径" }))], notices: [{ text: "隐藏通知" }], issues: [{ title: "提醒一", detail: "隐藏详情" }, { title: "提醒二" }, { title: "提醒三" }], ledger: "示例账本" }
   answers.getDiagnostics.lastDecision = { source: "judge", tier: "T2", why: "隐藏原因" }
   const unavailable = "主模型不可用：角色 rt-builder，模型 \"example/worker\"，原因：HTTP 404。请到 Router 设置页修改主模型，或改成「跟随会话」。"
@@ -241,7 +241,7 @@ test("Psychoscript 清单、导出、注册和 RPC", async () => {
   await parallel.args[0].onChange({ value: "0" })
   assert.equal(calls.find(([name]) => name === "updateSettings")[1].patch.maxParallel, 0)
   const rendered = JSON.stringify(page)
-  for (const value of ["3.6.9", "enforce", "example/judge", "example/worker"]) assert.ok(rendered.includes(value), value)
+  for (const value of ["3.7.0", "enforce", "example/judge", "example/worker"]) assert.ok(rendered.includes(value), value)
   const sessionRendered = JSON.stringify(registrations.dialog.render(view, { data: { sessionId: "s", directory: "/project" } }))
   assert.equal(walk(registrations.dialog.render(view, { data: { sessionId: "s", directory: "/project" } })).filter(n => n.type === "text" && n.args[0] === unavailable).length, 1)
   assert.ok(!JSON.stringify(registrations.dialog.render(view, { data: { sessionId: "other", directory: "/project" } })).includes("主模型不可用"))
@@ -262,7 +262,7 @@ async function renderSettings({ map, models, select, confirm, update } = {}) {
   const answers = {
     getSettings: { settings: { gateMode: "enforce", model: "", timeoutMs: 8000, maxParallel: 4, upstreamMinutes: 20, maxTokens: 256 } },
     getModelMap: {
-      roles: { "rt-advisor": { primary: "p/m1" }, "rt-scout": { primary: "inherit" } },
+      roles: { "rt-advisor": { primary: "p/m1" }, "rt-builder": { primary: "inherit" } },
       bindingRefs: { "rt-advisor": { providerID: "p", id: "m1" } },
       workerVariants: {}, bindings: {}, roleStates: {},
     },
@@ -270,7 +270,7 @@ async function renderSettings({ map, models, select, confirm, update } = {}) {
       { id: "p/m1", name: "M1", providerID: "p", providerName: "P", source: "runtime", variants: ["low", "high"] },
       { id: "p/m2", name: "M2", providerID: "p", providerName: "P", source: "runtime", variants: ["low"] },
     ], warnings: [] },
-    getDiagnostics: { version: "3.6.9", logs: [] },
+    getDiagnostics: { version: "3.7.0", logs: [] },
     getDefaultAgent: { value: "router", configPath: "", available: ["router"] },
   }
   answers.updateSettings = { settings: { ...answers.getSettings.settings, model: "p/m1" } }
@@ -292,7 +292,7 @@ async function renderSettings({ map, models, select, confirm, update } = {}) {
       selects.push(opts)
       if (select) return select(opts)
       if (String(opts.title).endsWith("推理档位")) return "variant:low"
-      if (String(opts.title).startsWith("侦察")) return "__none__"
+       if (String(opts.title).startsWith("执行") || String(opts.title).startsWith("侦察")) return "__none__"
       return opts.value && opts.value !== "__none__" ? opts.value : opts.options.find((o) => o.value !== "__none__")?.value ?? null
     },
     Open() {}, Close() {},
@@ -343,16 +343,17 @@ test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入"
   assert.deepEqual({ ...calls.findLast(([name]) => name === "updateModelMap")[1].workerVariants }, { "rt-advisor": "low" })
 
   assert.ok(!JSON.stringify(rows()).match(/共用兜底|回退方式|自定义回退链/))
-  assert.equal(buttons("rtk-role-rt-scout")[0].args[0].text, "跟随主对话")
+  assert.equal(buttons("rtk-role-rt-builder")[0].args[0].text, "跟随主对话")
   answers.listModels = { models: [], warnings: [] }
   await press("rtk-models")
-  await press("rtk-role-rt-scout")
+  await press("rtk-role-rt-builder")
   assert.deepEqual([...selects.at(-1).options].map(o => o.value), ["__none__"], "清单为空也能改成跟随主对话")
-  assert.deepEqual({ ...calls.findLast(([name]) => name === "updateModelMap")[1].roles["rt-scout"] }, { primary: "" })
+  const builderWrite = calls.findLast(([name, input]) => name === "updateModelMap" && input.roles?.["rt-builder"])
+  assert.equal(builderWrite?.[1].roles["rt-builder"]?.primary, "")
   assert.equal(prompts.length, 0, "模型与档位选择不得走 PromptAsync 手写")
 })
 
-const workers = ["rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]
+const workers = ["rt-advisor", "rt-builder", "rt-verifier"]
 const workerMap = (...refs) => ({ roles: Object.fromEntries(refs.map((primary, i) => [workers[i], { primary }])) })
 const runtime = (...refs) => refs.map(id => {
   const providerID = id.split("/")[0]
@@ -369,7 +370,7 @@ test("统一供应商：仅内置 worker 成组，入口紧邻并行数，取消
   const [group] = page.groups()
   assert.equal(group.id, groupID)
   assert.equal(group.title, "统一供应商 · m")
-  assert.equal(group.description, "顾问、侦察、执行、验收 · 当前供应商 A")
+  assert.equal(group.description, "顾问、执行、验收 · 当前供应商 A")
   const ids = page.rows().map(n => n.args[0].id)
   assert.equal(ids[ids.indexOf("rtk-parallel") - 1], groupID)
   assert.equal(page.buttons(groupID)[0].args[0].text, "切换供应商")
@@ -382,32 +383,53 @@ test("统一供应商：仅内置 worker 成组，入口紧邻并行数，取消
   assert.deepEqual(page.errors, [])
 })
 
+test("统一供应商：3 人、2 人、单人和残留角色键边界", async () => {
+  const allSame = workerMap("a/m", "b/m", "c/m")
+  const allPage = await renderSettings({ map: allSame, models: runtime("a/m", "b/m", "c/m") })
+  assert.equal(allPage.groups()[0].title, "统一供应商 · m")
+  assert.equal(allPage.groups()[0].description, "供应商混用：A × 1、B × 1、C × 1")
+  await allPage.press(groupID)
+  assert.deepEqual([...allPage.selects[0].options].map(o => o.value), ["a/m", "b/m", "c/m"])
+  assert.deepEqual(allPage.writes(), [{ roles: { "rt-builder": { primary: "a/m" }, "rt-verifier": { primary: "a/m" } } }])
+  const twoPage = await renderSettings({ map: workerMap("a/m", "b/m"), models: runtime("a/m", "b/m") })
+  assert.equal(twoPage.groups().length, 1)
+  assert.equal(twoPage.groups()[0].description, "供应商混用：A × 1、B × 1")
+  const onePage = await renderSettings({ map: workerMap("a/m"), models: runtime("a/m") })
+  assert.deepEqual(onePage.groups(), [])
+  const stale = workerMap("a/m", "b/m")
+  stale.roles["rt-scout"] = { primary: "c/m" }
+  const stalePage = await renderSettings({ map: stale, models: runtime("a/m", "b/m", "c/m") })
+  assert.equal(stalePage.groups().length, 1)
+  assert.equal(stalePage.groups()[0].description, "供应商混用：A × 1、B × 1")
+  assert.equal(stalePage.rows().some(n => n.args[0].id === "rtk-role-rt-scout"), false)
+})
+
 test("统一供应商：混用无预选，候选去重，整组一次提交，按返回 map 重绘", async () => {
-  const map = workerMap("a/m", "b/m", "a/m", "b/m")
+  const map = workerMap("a/m", "b/m", "a/m")
   const patch = workerMap(...workers.map(() => "c/m"))
   const page = await renderSettings({ map, models: runtime("a/m", "b/m", "c/m", "c/m"), select: () => "c/m" })
   page.answers.updateModelMap = patch
-  assert.equal(page.groups()[0]?.description, "供应商混用：A × 2、B × 2")
+  assert.equal(page.groups()[0]?.description, "供应商混用：A × 2、B × 1")
   await page.press(groupID)
   const [dialog] = page.selects
   assert.ok(!dialog.value)
-  assert.equal(dialog.title, "m · 统一 4 个 worker 的供应商")
+  assert.equal(dialog.title, "m · 统一 3 个 worker 的供应商")
   assert.deepEqual(structuredClone(dialog.options), ["a", "b", "c"].map(p => ({
-    value: `${p}/m`, label: `${p.toUpperCase()}（${p}）· 更改 ${p === "c" ? 4 : 2} 个 worker`,
+    value: `${p}/m`, label: `${p.toUpperCase()}（${p}）· 更改 ${p === "c" ? 3 : (p === "a" ? 1 : 2)} 个 worker`,
   })))
   assert.deepEqual(page.writes(), [patch])
   assert.match(page.groups()[0].description, /当前供应商 C$/)
 })
 
-test("统一供应商：嵌套模型完整匹配，两个组按首次出现排序且独立保存", async () => {
-  const map = workerMap("p1/org/m", "a/M", " p2 / org/m ", "b/M")
-  const models = runtime("p1/org/m", "p2/org/m", "a/M", "b/M", "z/m", "q/org/M")
+test("统一供应商：嵌套模型完整匹配，组按首次出现排序且独立保存", async () => {
+  const map = workerMap("p1/org/m", "a/M", " p2 / org/m ")
+  const models = runtime("p1/org/m", "p2/org/m", "a/M", "z/m", "q/org/M")
   const page = await renderSettings({ map, models, select: opts => opts.options[0].value })
-  const ids = ["rtk-provider-org%2Fm", "rtk-provider-M"]
+  const ids = ["rtk-provider-org%2Fm"]
   assert.deepEqual(page.groups().map(g => g.id), ids)
   for (const id of ids) await page.press(id)
-  assert.deepEqual(page.selects.map(s => Array.from(s.options, o => o.value)), [["p1/org/m", "p2/org/m"], ["a/M", "b/M"]])
-  assert.deepEqual(page.writes(), [{ roles: { "rt-builder": { primary: "p1/org/m" } } }, { roles: { "rt-verifier": { primary: "a/M" } } }])
+  assert.deepEqual(page.selects.map(s => Array.from(s.options, o => o.value)), [["p1/org/m", "p2/org/m"]])
+  assert.deepEqual(page.writes(), [{ roles: { "rt-verifier": { primary: "p1/org/m" } } }])
 })
 
 test("统一供应商：大小写不同、单人、继承、空值和非法引用不成组", async () => {
@@ -432,28 +454,28 @@ test("统一供应商：排除仅配置项，无候选只提示，唯一候选�
   const mixed = await renderSettings({ map: workerMap("a/m", "b/m"), models: [...runtime("a/m"), config], select: () => "a/m" })
   await mixed.press(groupID)
   assert.equal(mixed.selects[0].options.length, 1)
-  assert.deepEqual(mixed.writes(), [{ roles: { "rt-scout": { primary: "a/m" } } }])
+  assert.deepEqual(mixed.writes(), [{ roles: { "rt-builder": { primary: "a/m" } } }])
 })
 
 test("统一供应商：只确认变更成员缺失档位，拒绝不写，同意保留档位", async () => {
   const map = workerMap("a/m", "b/m", "b/m")
-  map.workerVariants = { "rt-advisor": "max", "rt-scout": "high", "rt-builder": "low" }
+  map.workerVariants = { "rt-advisor": "max", "rt-builder": "high", "rt-verifier": "low" }
   let accept = false
   const page = await renderSettings({ map, models: runtime("a/m"), select: () => "a/m", confirm: () => accept })
   await page.press(groupID)
-  assert.match(page.confirms[0].body, /以下固定档位在目标清单中未列出：侦察.*high。保留设置，运行时可能不生效。继续切换？/)
-  assert.doesNotMatch(page.confirms[0].body, /顾问|执行/)
+  assert.match(page.confirms[0].body, /以下固定档位在目标清单中未列出：执行.*high。保留设置，运行时可能不生效。继续切换？/)
+  assert.doesNotMatch(page.confirms[0].body, /顾问/)
   assert.deepEqual(page.writes(), [])
   accept = true
   await page.press(groupID)
   assert.equal(page.confirms.length, 2)
-  assert.deepEqual(page.writes(), [{ roles: { "rt-scout": { primary: "a/m" }, "rt-builder": { primary: "a/m" } } }])
+  assert.deepEqual(page.writes(), [{ roles: { "rt-builder": { primary: "a/m" }, "rt-verifier": { primary: "a/m" } } }])
 })
 
 test("统一供应商：选择时原引用变化或确认时清单变化，均提示刷新并中止", async () => {
   for (const changeRef of [true, false]) {
     const map = workerMap("a/m", "a/m")
-    map.workerVariants = { "rt-scout": "high" }
+    map.workerVariants = { "rt-builder": "high" }
     const models = runtime("b/m")
     const page = await renderSettings({ map, models,
       select: () => { if (changeRef) map.roles["rt-advisor"].primary = "z/m"; return "b/m" },
@@ -495,7 +517,7 @@ async function rpcRetryHarness(handler) {
   const answers = {
     getSettings: { settings: { gateMode: "enforce", model: "example/judge" } },
     getModelMap: { roles: {}, bindingRefs: {}, workerVariants: {}, bindings: {} },
-    getDiagnostics: { version: "3.6.9", logs: [] },
+    getDiagnostics: { version: "3.7.0", logs: [] },
     listModels: { models: [], warnings: [] },
     getDefaultAgent: { value: "router", configPath: "", available: [] },
   }
@@ -545,7 +567,7 @@ test("hotfix RPC 启动期不可用：先失败后成功会重试并正常加载
   const rendered = JSON.stringify(h.page())
   assert.ok(rendered.includes("settingsList"), "应渲染设置分区")
   assert.ok(rendered.includes("运行概况"), "应渲染设置内容")
-  assert.ok(rendered.includes("3.6.9"), "应显示诊断版本")
+  assert.ok(rendered.includes("3.7.0"), "应显示诊断版本")
   assert.ok(!rendered.includes("RPC is unavailable"), "不应残留错误文案")
   assert.ok(!rendered.includes("错误："), "不应显示错误节点")
 })

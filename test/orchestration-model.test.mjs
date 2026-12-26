@@ -448,7 +448,7 @@ test("orchmodel⑦：上限 2 时两片同时放行、第三片被拒", async ()
         advisorRow(),
         row(1, "甲片", "rt-deep", "plugin/one.js", "B1"),
         row(2, "乙片", "rt-verify", "plugin/two.js", "B1"),
-        row(3, "丙片", "rt-scout", "plugin/three.js", "B1"),
+        row(3, "丙片", "rt-builder", "plugin/three.js", "B1"),
       ])
       const kit = await boot()
       kit.toolBefore(dispatch(parent, "rt-deep", "甲片\n可改文件：plugin/one.js", "call-p1"))

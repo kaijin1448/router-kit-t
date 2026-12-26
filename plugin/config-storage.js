@@ -9,10 +9,21 @@ export function rolePrimary(value) {
 export function migrateRoleConfig(config) {
   if (!config || typeof config !== "object") return config
   const { ["common" + "Fallback"]: retired, ...current } = config
-  if (Object.hasOwn(config, "common" + "Fallback") || Object.values(config.roles ?? {}).some(value => value !== rolePrimary(value))) {
-    return { ...current, roles: Object.fromEntries(Object.entries(config.roles ?? {}).map(([role, value]) => [role, rolePrimary(value)])) }
+  const roles = Object.fromEntries(Object.entries(config.roles ?? {}).map(([role, value]) => [role, rolePrimary(value)]))
+  if (Object.hasOwn(roles, "rt-scout")) {
+    const scoutRole = roles["rt-scout"]
+    const builderRole = roles["rt-builder"]
+    if (!builderRole || builderRole.toLowerCase() === "inherit") roles["rt-builder"] = scoutRole
+    delete roles["rt-scout"]
   }
-  return config
+  const workerVariants = { ...(config.workerVariants ?? {}) }
+  if (Object.hasOwn(workerVariants, "rt-scout")) {
+    const scoutVariant = workerVariants["rt-scout"]
+    if (!(typeof workerVariants["rt-builder"] === "string" && workerVariants["rt-builder"].trim()) && typeof scoutVariant === "string" && scoutVariant.trim()) workerVariants["rt-builder"] = scoutVariant
+    delete workerVariants["rt-scout"]
+  }
+  const changed = Object.hasOwn(config, "commonFallback") || Object.values(config.roles ?? {}).some(value => value !== rolePrimary(value)) || Object.hasOwn(config.roles ?? {}, "rt-scout") || Object.hasOwn(config.workerVariants ?? {}, "rt-scout")
+  return changed ? { ...current, roles, workerVariants } : config
 }
 
 /**

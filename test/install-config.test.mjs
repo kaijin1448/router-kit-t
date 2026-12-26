@@ -16,6 +16,7 @@
  */
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
+import { createHash } from "node:crypto"
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
@@ -55,6 +56,112 @@ function runBin(configDir, name, ...args) {
     env: { ...process.env, OPENCODE_CONFIG_DIR: configDir }, encoding: 'utf8',
   })
 }
+
+const scout = "agents/rt-scout.md"
+const original = "旧版 scout"
+const hash = createHash("sha256").update(original).digest("hex")
+
+function scoutSandbox() {
+  const dir = makeConfigDir("retired-scout")
+  const file = join(dir, scout)
+  const manifest = join(dir, "router-kit-t", ".installed.json")
+  const entries = () => JSON.parse(readFileSync(manifest, "utf8"))
+  function run(name, status = 0) {
+    const res = runBin(dir, name)
+    assert.equal(res.status, status, res.stderr || res.stdout)
+    return res.stdout + res.stderr
+  }
+  function installOld(entry = { hash }) {
+    run("install")
+    writeFileSync(file, original)
+    writeFileSync(manifest, JSON.stringify({ ...entries(), [scout]: entry }))
+  }
+  return { dir, file, entries, run, installOld }
+}
+
+test("退役 scout：新装只有四个 agent，清单不接管 scout", () => {
+  const { dir, entries, run } = scoutSandbox()
+  run("install")
+  assert.deepEqual(listMd(join(dir, "agents")), ["router.md", "rt-advisor.md", "rt-builder.md", "rt-verifier.md"])
+  assert.equal(Object.hasOwn(entries(), scout), false)
+})
+
+test("退役 scout：升级保留旧文件和归属，卸载删除未改动文件", () => {
+  const { file, entries, run, installOld } = scoutSandbox()
+  installOld()
+  run("install")
+  assert.equal(readFileSync(file, "utf8"), original)
+  assert.deepEqual(entries()[scout], { hash })
+  run("uninstall")
+  assert.equal(existsSync(file), false)
+})
+
+test("退役 scout：升级保留 restore，卸载还原备份", () => {
+  const { dir, file, entries, run, installOld } = scoutSandbox()
+  const entry = { hash, restore: "router-kit-t-files-backup-123" }
+  installOld(entry)
+  const backup = join(dir, entry.restore, scout)
+  mkdirSync(dirname(backup), { recursive: true })
+  writeFileSync(backup, "安装前的原件")
+  run("install")
+  assert.deepEqual(entries()[scout], entry)
+  run("uninstall")
+  assert.equal(readFileSync(file, "utf8"), "安装前的原件")
+})
+
+test("退役 scout：备份缺失时卸载报错并保留文件", () => {
+  const { file, run, installOld } = scoutSandbox()
+  installOld({ hash, restore: "router-kit-t-files-backup-123" })
+  assert.match(run("uninstall", 1), /找不到原始备份/)
+  assert.equal(readFileSync(file, "utf8"), original)
+})
+
+test("退役 scout：升级不刷新旧 hash，卸载保留用户改动并提示", () => {
+  const { file, entries, run, installOld } = scoutSandbox()
+  installOld()
+  writeFileSync(file, "用户改动")
+  run("install")
+  assert.equal(readFileSync(file, "utf8"), "用户改动")
+  assert.equal(entries()[scout].hash, hash)
+  assert.ok(run("uninstall").includes(`保留 ${scout}（安装后有改动）`))
+  assert.equal(readFileSync(file, "utf8"), "用户改动")
+})
+
+test("退役 scout：无归属的同名文件不接管也不删除", () => {
+  const { file, entries, run } = scoutSandbox()
+  mkdirSync(dirname(file))
+  writeFileSync(file, "用户自建")
+  run("install")
+  assert.equal(readFileSync(file, "utf8"), "用户自建")
+  assert.equal(Object.hasOwn(entries(), scout), false)
+  run("uninstall")
+  assert.equal(readFileSync(file, "utf8"), "用户自建")
+})
+
+test("退役 scout：已删除文件卸载时跳过", () => {
+  const { file, run, installOld } = scoutSandbox()
+  installOld()
+  rmSync(file)
+  run("uninstall")
+  assert.equal(existsSync(file), false)
+})
+
+test("退役 scout：即使链接目标内容匹配也保留链接并提示", (t) => {
+  const { dir, file, run, installOld } = scoutSandbox()
+  installOld()
+  const target = join(dir, "target.md")
+  writeFileSync(target, original)
+  rmSync(file)
+  try {
+    symlinkSync(target, file, "file")
+  } catch (error) {
+    if (!["EPERM", "EACCES", "UNKNOWN"].includes(error.code)) throw error
+    return t.skip(error.code)
+  }
+  assert.match(run("uninstall"), /保留 agents\/rt-scout\.md.*链接/)
+  assert.ok(lstatSync(file).isSymbolicLink())
+  assert.equal(readFileSync(target, "utf8"), original)
+})
 
 test('plan-skill：预演、安装、体检、冲突恢复及用户修改保留', () => {
   const dir = makeConfigDir('plan-skill')

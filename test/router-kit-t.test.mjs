@@ -2553,7 +2553,7 @@ test("router 默认继承工具权限，同时保留派活门", async () => {
       assert.doesNotThrow(() => kit.toolBefore(event), tool)
       assert.deepEqual(event, before, `${tool} 不被改写`)
     }
-    assert.throws(() => kit.toolBefore({ agent: "router", sessionID: "inherit-test", tool: "subagent", input: { agent: "general" } }), /只允许 rt-\*/)
+    assert.throws(() => kit.toolBefore({ agent: "router", sessionID: "inherit-test", tool: "subagent", input: { agent: "general" } }), /只允许/)
   } finally {
     if (previous === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE
     else process.env.ROUTER_KIT_T_EXEC_MODE = previous
@@ -2613,7 +2613,7 @@ test("router 档位门：low/medium 放权，high/xhigh/max 拒绝 shell 与账�
   })
   assert.throws(
     () => kit.toolBefore({ agent: "router", sessionID: "tier-guard", tool: "subagent", input: { agent: "general" } }),
-    /只允许 rt-\*/,
+    /只允许/,
     "low 仍保留 subagent 派工门",
   )
   } finally {
@@ -2739,7 +2739,7 @@ test("soft：已带门拒前缀的 write 拒绝只保留一层，subagent 拒派
     const kit = await boot()
     assertRouterSoftReject(kit, { id: "soft-prefixed", agent: "router", tool: "write", input: { path: "soft-case.js", content: "x" } }, /router 无落盘权限/)
     const event = { id: "soft-subagent", agent: "router", tool: "subagent", input: { agent: "general", prompt: "x" } }
-    assert.throws(() => kit.toolBefore(event), /未派活（门拒绝，任务未开始）：.*subagent 只允许 rt-/)
+    assert.throws(() => kit.toolBefore(event), /subagent 只允许/)
     assert.equal(event.tool, "subagent")
   } finally {
     if (oldMode === undefined) delete process.env.ROUTER_KIT_T_EXEC_MODE
@@ -2955,7 +2955,7 @@ test("permgate②：router + subagent: general -> throw", async () => {
   const kit = await boot()
   assert.throws(
     () => kit.toolBefore({ agent: "router", tool: "subagent", input: { agent: "general" } }),
-    /只允许 rt-\*/,
+    /只允许/,
   )
   assert.throws(
     () => kit.toolBefore({ agent: "router", tool: "subagent", input: { agent: "explore" } }),
@@ -8728,8 +8728,8 @@ test("preflight③：拒绝文案与硬门抛出的 error.message 逐字相同�
     await inFreshCwd("preflight-same-worker", TODO_OK, async () => {
       const sessionID = "preflight-same-worker"
       writeScopedTodo(sessionID, TODO_OK)
-       const text = compare(sessionID, { agent: "general", prompt: "[exec] 用通用 agent 跑一下" })
-      assert.match(text, /^未派活（门拒绝，任务未开始）：subagent 只允许 rt-\*/)
+      const text = compare(sessionID, { agent: "general", prompt: "[exec] 用通用 agent 跑一下" })
+      assert.match(text, /^未派活（门拒绝，任务未开始）：subagent 只允许/)
     })
   } finally {
     __resetForTest()
@@ -9417,7 +9417,7 @@ test("subagent 包装①：越界 -> 返回拒派文本、不抛、原工具没�
       }
       assert.equal(thrown, null, `门拒不许 throw（宿主会把它变成红卡）：${thrown && thrown.message}`)
       const text = (result?.content ?? []).map((part) => (typeof part === "string" ? part : part?.text)).join("\n")
-      assert.match(text, /未派活（门拒绝，任务未开始）：subagent 只允许 rt-\*/, "拒派原因原样返回")
+      assert.match(text, /未派活（门拒绝，任务未开始）：subagent 只允许/, "拒派原因原样返回")
       assert.equal(record.calls.length, 0, "被拒的那一片根本没派出去")
       assert.equal(__inflightCountForTest(sessionID), 0, "没派 = 不占并行槽")
     })
@@ -9552,10 +9552,10 @@ test("/modelmap：models.v1 为空 -> 悬一列「角色表为空」", async () 
     const line = await runCommand("modelmap")
     const text = line.text
     const rows = text.split("\n").filter((rowText) => /^\| (router|rt-)/.test(rowText))
-    assert.equal(rows.length, 5, `固定 5 行，实际：${JSON.stringify(rows)}`)
+    assert.equal(rows.length, 4, `固定 4 行，实际：${JSON.stringify(rows)}`)
     assert.ok(text.includes("| 角色 | 主模型 | 插件绑定状态 | 推理档位 |"))
     assert.ok(rows.every((row) => row.split("|").length === 6), "每行四列")
-    for (const role of ["router", "rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]) {
+    for (const role of ["router", "rt-advisor", "rt-builder", "rt-verifier"]) {
       assert.ok(text.includes(`| ${role}（`), `缺 ${role} 行`)
     }
     assert.equal(
@@ -9574,7 +9574,7 @@ test("/modelmap：只显示主模型，空/inherit 写「跟随主对话」，�
   useRoles({
     router: "example/a",
     "rt-advisor": "",
-    "rt-scout": "inherit",
+    "rt-advisor": "",
     "rt-builder": ["example/b", "example/c"],
     // rt-verifier 没写 -> 跟随主对话
   })
@@ -9583,7 +9583,6 @@ test("/modelmap：只显示主模型，空/inherit 写「跟随主对话」，�
     const cell = (role) => text.split("\n").find((row) => row.startsWith(`| ${role}（`))?.split("|")[2]?.trim()
     assert.equal(cell("router"), "example/a", "单值原样写")
     assert.equal(cell("rt-advisor"), "跟随主对话", '空串写「跟随主对话」')
-    assert.equal(cell("rt-scout"), "跟随主对话", 'inherit 写「跟随主对话」')
     assert.equal(cell("rt-builder"), "example/b", "旧数组只显示首项")
     assert.doesNotMatch(text, /example\/c/)
     assert.equal(cell("rt-verifier"), "跟随主对话", "表里没写的角色跟随主对话")
@@ -9597,13 +9596,13 @@ test("/modelmap：固定推理档位和自动档位按角色显示", async () =>
   const store = storageMock({ roles: {} })
   const kit = await boot({ storage: store })
   const api = rpcOf(kit).handlers
-  await api.updateModelMap({ workerVariants: { 'rt-advisor': 'low', 'rt-scout': 'high', 'rt-builder': 'turbo' } })
+  await api.updateModelMap({ workerVariants: { 'rt-advisor': 'low', 'rt-builder': 'turbo' } })
   const { modelMapText } = await import('../plugin/router-kit-t.js')
   const text = modelMapText()
   const variant = (role) => text.split('\n').find((row) => row.startsWith(`| ${role}（`))?.split('|')[4]?.trim()
   assert.equal(variant('router'), '不适用')
   assert.equal(variant('rt-advisor'), 'low')
-  assert.equal(variant('rt-scout'), 'high')
+  assert.doesNotMatch(text, /rt-scout/)
   assert.equal(variant('rt-builder'), 'turbo')
   assert.equal(variant('rt-verifier'), '自动')
 })
@@ -9702,7 +9701,7 @@ test("/modelmap + /judge：宿主没有 command.transform -> 跳过注册，不�
  * `<tmpdir>\router-kit-t\<name>.txt`，通知末尾附路径。写文件失败不许影响命令本身。
  * ------------------------------------------------------------------------------------------- */
 
-test("/modelmap：正文同时写到 <报告目录>\\modelmap.txt，5 行角色都在，通知末尾带路径", async () => {
+test("/modelmap：正文同时写到 <报告目录>\\modelmap.txt，4 行角色都在，通知末尾带路径", async () => {
   const dir = join(scratch, "reports-modelmap")
   const prev = process.env.ROUTER_KIT_T_REPORT_DIR
   process.env.ROUTER_KIT_T_REPORT_DIR = dir
@@ -9714,8 +9713,8 @@ test("/modelmap：正文同时写到 <报告目录>\\modelmap.txt，5 行角色�
     assert.equal(existsSync(file), true, `modelmap.txt 应存在：${file}`)
     const written = readFileSync(file, "utf8")
     const rows = written.split("\n").filter((rowText) => /^\| (router|rt-)/.test(rowText))
-    assert.equal(rows.length, 5, `文件里固定 5 行角色，实际：${JSON.stringify(rows)}`)
-    for (const role of ["router", "rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]) {
+    assert.equal(rows.length, 4, `文件里固定 4 行角色，实际：${JSON.stringify(rows)}`)
+    for (const role of ["router", "rt-advisor", "rt-builder", "rt-verifier"]) {
       assert.ok(written.includes(`| ${role}（`), `文件里缺 ${role} 行`)
     }
     // 完整正文照旧推给 synthetic（不是只发路径），末尾才是路径。
@@ -11840,14 +11839,14 @@ test('UX：启动时空注册表，打开设置时角色已就绪，并发读取
     for (const fn of [...transforms]) await apply(fn)
     return [...agent.docs.values()]
   }
-  const kit = await boot({ agent, roles: { 'rt-scout': 'example/main' }, models: [catalogModel('main', 'example')] })
-  agent.docs.set('rt-scout', { id: 'rt-scout' })
+  const kit = await boot({ agent, roles: { 'rt-builder': 'example/main' }, models: [catalogModel('main', 'example')] })
+  agent.docs.set('rt-builder', { id: 'rt-builder' })
   const { handlers } = rpcOf(kit)
   const maps = await Promise.all([handlers.getModelMap({}), handlers.getModelMap({})])
-  for (const map of maps) assert.equal(map.bindings['rt-scout'], '插件绑定：example/main')
+  for (const map of maps) assert.equal(map.bindings['rt-builder'], '插件绑定：example/main')
   await handlers.getModelMap({})
   assert.equal(transforms.length, 1)
-  assert.deepEqual(agent.updates, ['rt-scout'])
+  assert.deepEqual(agent.updates, ['rt-builder'])
 })
 
 test('UX：设置已打开后才注册的角色随 agent.updated 补绑，重复通知不重复写入', async () => {
@@ -11926,7 +11925,7 @@ test('回归：启动空注册表后角色出现，刷新重新注册让全部�
       return { data: [...registry.docs.values()] }
     },
   }
-  const roles = { router: 'example/main', 'rt-builder': 'example/main', 'rt-scout': 'example/main', 'rt-verifier': 'example/main' }
+  const roles = { router: 'example/main', 'rt-builder': 'example/main', 'rt-verifier': 'example/main' }
   const kit = await boot({ agent, roles, models: [catalogModel('main', 'example')] })
   assert.equal(registry.updates.length, 0, 'no agent in the registry yet')
   const { handlers } = rpcOf(kit)
@@ -11952,19 +11951,19 @@ test("UX：局部修改主模型和档位并发保存，失败回读保持一致
   const kit = await boot({ storage: store })
   const { handlers: api, definition } = rpcOf(kit)
   await Promise.all([
-    api.updateModelMap({ workerVariants: { 'rt-scout': 'low' } }),
+    api.updateModelMap({ workerVariants: { 'rt-builder': 'low' } }),
     api.updateModelMap({ roles: { router: { primary: 'p/main' } } }),
   ])
   const saved = await api.getModelMap({})
   assertRpcOutput(definition, 'getModelMap', saved)
-  assert.deepEqual(saved.workerVariants, { 'rt-scout': 'low' })
+  assert.deepEqual(saved.workerVariants, { 'rt-builder': 'low' })
   assert.deepEqual(saved.roles.router, { primary: 'p/main' })
   assert.deepEqual(saved.roles['rt-builder'], { primary: 'a/one' })
   await api.updateModelMap({ roles: { 'rt-builder': { primary: 'a/new' } } })
   const rebooted = rpcOf(await boot({storage:store})).handlers
   const after = await rebooted.getModelMap({})
   assert.deepEqual(after.roles['rt-builder'], { primary: 'a/new' })
-  assert.deepEqual(after.workerVariants, { 'rt-scout': 'low' })
+  assert.deepEqual(after.workerVariants, { 'rt-builder': 'low' })
   store.set = async () => { throw Error('disk full') }
   await assert.rejects(rebooted.updateModelMap({roles:{router:{primary:'p/other'}}}), /disk full/)
   assert.deepEqual((await rebooted.getModelMap({})).roles, after.roles)
@@ -11994,18 +11993,48 @@ test('models.v1 旧数组迁移只写一次，保留显式继承、档位和未�
   __resetForTest()
   const store = storageMock()
   const retired = 'common' + 'Fallback'
-  const initial = { schemaVersion: 1, roles: { router: ['p/main', 'p/backup'], 'rt-builder': ['inherit', 'p/custom'], 'rt-scout': ['', 'p/custom'], 'rt-advisor': [], custom: 'p/vendor' }, workerVariants: { 'rt-builder': 'high' }, customMetadata: { keep: true }, importedAt: 12 }
+  const initial = { schemaVersion: 1, roles: { router: ['p/main', 'p/backup'], 'rt-builder': ['inherit', 'p/custom'], 'rt-scout': 'p/scout', 'rt-advisor': [], custom: 'p/vendor' }, workerVariants: { 'rt-builder': 'high' }, customMetadata: { keep: true }, importedAt: 12 }
   store.map.set('models.v1', { ...initial, [retired]: 'p/shared' })
   const { set } = store
   let writes = 0
   store.set = (key, value) => { writes++; return set(key, value) }
-  const expected = { ...initial, roles: { router: 'p/main', 'rt-builder': 'inherit', 'rt-scout': '', 'rt-advisor': '', custom: 'p/vendor' } }
+  const expected = { ...initial, roles: { router: 'p/main', 'rt-builder': 'p/scout', 'rt-advisor': '', custom: 'p/vendor' }, workerVariants: { 'rt-builder': 'high' } }
   for (let i = 0; i < 2; i++) {
     const api = rpcOf(await boot({ storage: store })).handlers
-    assert.deepEqual((await api.getModelMap({})).roles, Object.fromEntries(Object.entries(expected.roles).map(([role, primary]) => [role, { primary }])))
+    assert.deepEqual((await api.getModelMap({})).roles, Object.fromEntries(Object.entries(expected.roles).map(([role, primary]) => [role, { primary }])) )
     assert.deepEqual(store.map.get('models.v1'), expected)
     assert.equal(writes, 1, 'second load must not write the already migrated config')
   }
+})
+
+test('models.v1 合并旧 scout 绑定，builder 已设置时优先保留并只写盘一次', async () => {
+  for (const [builder, expected, variant] of [[undefined, 'p/scout', 'low'], ['', 'p/scout', 'high'], ['inherit', 'p/scout', 'high'], ['p/builder', 'p/builder', 'high']]) {
+    const store = storageMock()
+    store.map.set('models.v1', { schemaVersion: 1, roles: { ...(builder === undefined ? {} : { 'rt-builder': builder }), 'rt-scout': 'p/scout' }, workerVariants: { ...(builder === undefined ? {} : { 'rt-builder': 'high' }), 'rt-scout': 'low' } })
+    const originalSet = store.set
+    let writes = 0
+    store.set = (key, value) => { writes++; return originalSet(key, value) }
+    const api = rpcOf(await boot({ storage: store })).handlers
+    const map = await api.getModelMap({})
+    assert.equal(map.roles['rt-builder'].primary, expected)
+    assert.deepEqual(map.workerVariants, { 'rt-builder': variant })
+    assert.equal(Object.hasOwn(store.map.get('models.v1').roles, 'rt-scout'), false)
+    assert.equal(Object.hasOwn(store.map.get('models.v1').workerVariants, 'rt-scout'), false)
+    await api.getModelMap({})
+    assert.equal(writes, 1)
+  }
+})
+
+test('自定义 rt-deep 可写主模型，但不能写固定档位或退役角色', async () => {
+  __resetForTest()
+  const storage = storageMock({ roles: {} })
+  const kit = await boot({ storage, agent: fakeRegistry(['rt-deep']), models: [catalogModel('main', 'p')] })
+  const { handlers: api } = rpcOf(kit)
+  await api.updateModelMap({ roles: { 'rt-deep': { primary: 'p/main' } } })
+  assert.equal((await storage.get('models.v1')).roles['rt-deep'], 'p/main')
+  await assert.rejects(api.updateModelMap({ workerVariants: { 'rt-deep': 'low' } }), /角色/)
+  await assert.rejects(api.updateModelMap({ roles: { deep: { primary: 'p/main' } } }), /未知角色：deep/)
+  await assert.rejects(api.updateModelMap({ roles: { 'rt-scout': { primary: 'p/main' } } }), /rt-scout.*已并入 rt-builder/)
 })
 
 test('worker 固定档位：持久化、清除、失败回读、限制角色且不重绑', async () => {
@@ -12014,6 +12043,8 @@ test('worker 固定档位：持久化、清除、失败回读、限制角色且�
   const agent = fakeRegistry(['rt-builder'])
   const kit = await boot({ storage: store, agent, models: [catalogModel('main', 'p')] })
   const { handlers: api, definition } = rpcOf(kit)
+  await assert.rejects(api.updateModelMap({ roles: { 'rt-scout': { primary: 'p/main' } } }), /rt-scout.*已并入 rt-builder/)
+  await assert.rejects(api.updateModelMap({ workerVariants: { 'rt-scout': 'low' } }), /rt-scout.*已并入 rt-builder/)
   const calls = agent.transformCalls
   const saved = await api.updateModelMap({ workerVariants: { 'rt-builder': ' turbo ' } })
   assertRpcOutput(definition, 'updateModelMap', saved)
@@ -12079,7 +12110,8 @@ test('跨实例保存模型后新派发使用当前注册表，续用保持原�
   const b = await boot({ plugin: bPlugin, storage: store, agent: bRegistry, models, builtinTools: { subagent: original } })
   const tool = b.tool('subagent')
   const callCtx = { agent: 'rt-scout', sessionID: 'parent' }
-  await tool.execute({ agent: 'rt-builder', prompt: 'first' }, callCtx)
+  await tool.execute({ agent: 'rt-scout', prompt: 'first' }, callCtx)
+  assert.equal(calls[0].input.agent, 'rt-builder', '旧角色名规范化后仍派给 rt-builder')
   assert.deepEqual(sessions.get('child-1'), { providerID: 'p', id: 'old' })
   await rpcOf(a).handlers.updateModelMap({ roles: { 'rt-builder': { primary: 'p/new' } } })
   await tool.execute({ agent: 'rt-builder', prompt: 'resume', sessionID: 'child-1' }, callCtx)

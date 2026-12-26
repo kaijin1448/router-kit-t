@@ -1,6 +1,6 @@
 # router-kit-t
 
-给 OpenCode 2.x 用的档位路由与编排插件包（当前版本 3.6.9）。
+给 OpenCode 2.x 用的档位路由与编排插件包（当前版本 3.7.0）。
 
 ## 快速开始
 
@@ -17,7 +17,7 @@
 - 未派活或等待超时：核对当前 Agent、任务依赖和并行额度。预算提醒与记录回收不代表任务停止。确认停止后再续作。
 - 分享问题：高级与诊断 → 预览并导出。导出使用字段白名单，判官原始日志另含用户文本，不包含在导出中。
 
-每条消息进来，插件先判它的难度，把这一轮请求的推理档位改成 low / medium / high / xhigh / max 里对的那一档；另附一套编排 agent：`router` 拆活派活，4 个 worker（`rt-advisor` / `rt-scout` / `rt-builder` / `rt-verifier`）分工执行。配置全部在 OpenCode 的「设置 → Router」页里，没有独立面板，也不启后台常驻服务。
+每条消息进来，插件先判它的难度，把这一轮请求的推理档位改成 low / medium / high / xhigh / max 里对的那一档；另附一套编排 agent：`router` 拆活派活，3 个 worker（`rt-advisor` / `rt-builder` / `rt-verifier`）分工执行。配置全部在 OpenCode 的「设置 → Router」页里，没有独立面板，也不启后台常驻服务。
 
 宿主确认的根 router 可自拟方案。`ROUTER_KIT_T_SELF_PLAN` 未设置或为 `auto` 时，自动白名单目前只识别指定本地 `.md` / `.txt` 文档的错别字修正和示例复查，例如「修正 README.md 错别字，复查 README.md 示例」；测试和其他小修不属于白名单。原始请求、账本和派工动作须一致，路径须具体且在项目内。`0` 或非法值关闭自动放行，`1` 使用账本表下独立标记的显式模式。身份未知或子会话、部署、权限、凭据、删除、越界、高风险、范围不明或含未知附加动作时交给 `rt-advisor`。预检和派工硬门及其他权限与编排门保持生效。
 
@@ -42,7 +42,7 @@ node ./bin/install.mjs
 | 动作 | 目标 |
 | --- | --- |
 | 复制插件文件与 `package.json`（版本刷新） | `~/.config/opencode/router-kit-t/` |
-| 复制 5 个 agent | `~/.config/opencode/agents/` |
+| 复制 4 个 agent | `~/.config/opencode/agents/` |
 | 复制 `fanout.md` | `~/.config/opencode/commands/` |
 | 在全局 `opencode.jsonc` 的 `plugins` 数组登记 `"./router-kit-t"` | 改前写 `.bak-<时间戳>` 备份 |
 
@@ -132,7 +132,6 @@ storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并
   "roles": {
     "router": "",
     "rt-advisor": "",
-    "rt-scout": "example-provider/<model>",
     "rt-builder": "example-provider/<model>",
     "rt-verifier": "example-provider/<model>"
   }
@@ -141,9 +140,10 @@ storage 为空时用内置默认值（判官跟随主对话、超时 8 秒、并
 
 - 每个角色只保存一个 `<provider>/<modelID>` 主模型；旧数组迁移时只保留第一项并丢弃旧尾链与共用兜底。
 - `""` 或 `"inherit"` = 跟随会话模型。
-- 四个 worker 可在设置页分别选择固定推理档位；选项只来自其实际绑定模型的运行时清单。选择「自动」会清除固定档位；绑定或清单尚未确认时仍可清除。已保存档位不在当前清单时会显示不可用，刷新模型可重新核对。运行时还会检查实际请求模型及配置声明，固定档位不可用时不会强行应用，可在会话诊断中查看结果。
-- 只对 `router` 与 4 个 `rt-*` 生效，其他 key 一律跳过并记日志。写和撤都只动插件自己写过的那条 ref，用户手设在 agent 上的 model 不接管。
-- 没有任何角色值时，5 个 agent 全部跟随会话模型。
+- 旧 `rt-scout` 的主模型和固定档位会自动迁移到 `rt-builder`（优先保留后者已指定的主模型和档位），旧派活目标 `rt-scout` 也会映射到 `rt-builder`。
+- 三个 worker 可在设置页分别选择固定推理档位；选项只来自其实际绑定模型的运行时清单。选择「自动」会清除固定档位；绑定或清单尚未确认时仍可清除。已保存档位不在当前清单时会显示不可用，刷新模型可重新核对。运行时还会检查实际请求模型及配置声明，固定档位不可用时不会强行应用，可在会话诊断中查看结果。
+- 只对 `router` 与 3 个 `rt-*` 生效，其他 key 一律跳过并记日志。写和撤都只动插件自己写过的那条 ref，用户手设在 agent 上的 model 不接管。
+- 没有任何角色值时，4 个 agent 全部跟随会话模型。
 - `ROUTER_KIT_T_AGENT_MODELS=0` 整体关闭（不读 storage）。改完要重启 OpenCode。
 
 ### 主模型绑定检查
@@ -273,17 +273,16 @@ git status|diff|log|show|rev-parse|describe|branch|tag|ls-files|blame|shortlog|c
 
 这节解决：看到"权限被拒"或"没被拒"时，先搞清楚该找插件还是找 agent 的 md。
 
-包里有互不知情的两套权限面：`router` 由插件代码裁决，4 个 `rt-*` 只靠 `agents/*.md` 的 front-matter 交给宿主执行。
+包里有互不知情的两套权限面：`router` 由插件代码裁决，3 个 `rt-*` 只靠 `agents/*.md` 的 front-matter 交给宿主执行。
 
 | 角色 | 写盘与 shell 谁强制 | 关掉 `ROUTER_KIT_T_GATE=0` 后还剩什么 |
 | --- | --- | --- |
 | `router` | 插件钩子检查写盘、shell、websearch 和派活；browser 由宿主管理 | 关闭本插件门不会取消宿主和 Agent 自身的权限 |
 | `rt-advisor` | front-matter：`read` / `glob` / `grep` / `webfetch` allow；`write` / `edit` / `shell` / `browser` / `websearch` / `subagent` deny。插件不参与 | 不变（与门开关无关） |
-| `rt-scout` | front-matter：`read` / `glob` / `grep` / `webfetch` / `websearch` allow；`edit` / `shell` / `browser` / `subagent` deny | 不变 |
-| `rt-builder` | front-matter：`edit` / `shell` / `browser` allow；`subagent` deny | 不变 |
+| `rt-builder` | front-matter：`read` / `glob` / `grep` / `webfetch` / `websearch` / `edit` / `shell` / `browser` allow；`subagent` deny | 不变 |
 | `rt-verifier` | front-matter：`shell` allow；`edit` / `subagent` / `webfetch` / `websearch` / `browser` deny | 不变 |
 
-两点读法：`router` 是唯一"代码强制"的角色；其余 4 个改 md 立刻生效、插件里搜不到对应代码。所以 `ROUTER_KIT_T_GATE=0` 不是"关掉某个角色的权限"，只是把 `router` 从代码强制退回 prompt 声明。
+两点读法：`router` 是唯一"代码强制"的角色；其余 3 个改 md 立刻生效、插件里搜不到对应代码。所以 `ROUTER_KIT_T_GATE=0` 不是"关掉某个角色的权限"，只是把 `router` 从代码强制退回 prompt 声明。
 
 ## 命令
 
@@ -431,7 +430,7 @@ plugin/rpc.js                设置页与插件进程之间的 RPC 契约
 plugin/config-storage.js     配置存储（只读 ctx.storage 的 settings.v1 / models.v1）
 plugin/diagnostics.js        诊断记录
 plugin/gui/plugin.toml、init.js  设置页与会话入口（Psychoscript）
-agents/*.md                 5 个 agent：router / rt-advisor / rt-scout / rt-builder / rt-verifier
+agents/*.md                 4 个 agent：router / rt-advisor / rt-builder / rt-verifier
 commands/fanout.md          /fanout（/modelmap 与 /judge 由插件注册，没有 md）
 test/                       测试（随仓库提交，不发进 npm 包）
 ```

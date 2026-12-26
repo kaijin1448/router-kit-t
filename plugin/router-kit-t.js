@@ -42,7 +42,7 @@
  * the switch keeps the old behaviour reachable without a redeploy.
  */
 
-const VERSION = "3.6.9"
+const VERSION = "3.7.0"
 
 /**
  * Env:
@@ -124,12 +124,12 @@ const VERSION = "3.6.9"
  *
  *   { "roles": { "router": "example/deepseek-v4-pro",
  *                "rt-advisor": "example/deepseek-v4-pro",
- *                "rt-scout": "",
  *                "rt-builder": "",
  *                "rt-verifier": "" } }
  *
  * Each role has one primary ref (`<provider>/<model>`) or an explicit "" / "inherit" setting.
- * Only `router` and `rt-*` may be bound. Requested refs must be in the runtime inventory;
+ * Only `router`, `rt-advisor`, `rt-builder` and `rt-verifier` may be bound (old `rt-scout` configs
+ * migrate into `rt-builder`). Requested refs must be in the runtime inventory;
  * a declared ref can wait for the catalog to load. Unavailable refs are reported to the affected
  * session; a runtime failure does not change the binding or the host's non-network retry decision.
  *
@@ -1464,13 +1464,14 @@ export function lowestVariant(declared) {
  * ------------------------------------------------------------------------------------------- */
 const ROUTER_AGENT_ID = "router"
 const WORKER_AGENT_PREFIX = "rt-"
-const FIXED_VARIANT_WORKERS = new Set(['rt-advisor', 'rt-scout', 'rt-builder', 'rt-verifier'])
+const FIXED_VARIANT_WORKERS = new Set(['rt-advisor', 'rt-builder', 'rt-verifier'])
+const canonicalAgentID = (agentID) => String(agentID ?? "").trim() === "rt-scout" ? "rt-builder" : String(agentID ?? "").trim()
 /** Values that mean "keep whatever this agent already has". */
 const INHERIT_VALUES = new Set(["", "inherit"])
 
 /** True for the agents this kit owns -- the only ones it is allowed to rewrite. */
 export function isKitAgentID(agentID) {
-  const id = String(agentID ?? "").trim()
+  const id = canonicalAgentID(agentID)
   return id === ROUTER_AGENT_ID || id.startsWith(WORKER_AGENT_PREFIX)
 }
 
@@ -1539,6 +1540,7 @@ async function __writeModelMap(ctx, next, variants) {
   const stored = migrateRoleConfig(await ctx.storage.get('models.v1'))
   const current = { ...stored?.roles }
   for (const [name, entry] of Object.entries(next ?? {})) {
+    if (name === 'rt-scout') throw Error('未知角色：rt-scout（已并入 rt-builder）')
     if (!isKitAgentID(name)) throw Error('未知角色：' + name)
     if (!entry || Object.keys(entry).length !== 1 || typeof entry.primary !== 'string') throw Error('角色配置只接受主模型')
     const primary = entry.primary.trim()
@@ -1547,7 +1549,7 @@ async function __writeModelMap(ctx, next, variants) {
   }
   const workerVariants = { ...stored?.workerVariants }
   for (const [name, value] of Object.entries(variants ?? {})) {
-    if (!FIXED_VARIANT_WORKERS.has(name)) throw Error('未知 worker 角色：' + name)
+    if (!FIXED_VARIANT_WORKERS.has(name)) throw Error('未知 worker 角色：' + name + (name === 'rt-scout' ? '（已并入 rt-builder）' : ''))
     if (typeof value !== 'string') throw Error('worker 档位必须是字符串')
     if (value.trim()) workerVariants[name] = value.trim()
     else delete workerVariants[name]
@@ -8808,7 +8810,7 @@ function routerPreflight(input, context, ctx) {
     // Same base derivation and same locator as the gate, so the rejection text is identical.
     // 门链是只读的，preflight 与硬门拿到的结论逐字相同。
     const base = gateBase(ctx, event)
-    const locate = planLocator(base, event.input.agent, sessionID, dispatchPromptText(event))
+    const locate = planLocator(base, canonicalAgentID(event.input.agent), sessionID, dispatchPromptText(event))
     const observed = []
     const rejection = silently(() => dispatchVerdict(event, base, locate, { dryRun: true, observed }))
     return { content: JSON.stringify({ ok: rejection == null, rejection: rejection ?? null, gate: "on", ...(rejection == null && observed.length ? { wouldReject: observed[0] } : {}) }) }
@@ -9323,6 +9325,7 @@ function wrapRejection(text, tool = 'subagent') {
  * 门链是只读的：不发工具调用、不落盘，所以 preflight 与硬门拿到的结论逐字相同。
  */
 function dispatchVerdict(event, base, locate, opts = {}) {
+  if (event?.input?.agent === "rt-scout") event = { ...event, input: { ...event.input, agent: "rt-builder" } }
   return wrapRejection(dispatchGateChain(event, base, locate, opts))
 }
 
@@ -9475,7 +9478,7 @@ function noteDispatchAttempt(event) {
 function dispatchGateChain(event, base, locate, opts = {}) {
   const agent = String(event?.input?.agent ?? "")
   if (!agent.startsWith("rt-")) {
-    return `subagent 只允许 rt-*（rt-advisor/rt-scout/rt-builder/rt-verifier），内置 general/explore 未授权。收到 ${agent || "(空)"}。`
+    return `subagent 只允许 rt-advisor/rt-builder/rt-verifier，内置 general/explore 未授权。收到 ${agent || "(空)"}。`
   }
   const retryReject = retryVerdict(event)
   if (retryReject) return retryReject
@@ -9702,16 +9705,16 @@ function routerGateChain(tool, event, base, locate, allowed = false) {
       log(
         `router gate: edit/write/patch outside the ledger -- ${outside.path} -> ${outside.resolved} reason=${outside.reason}`,
       )
-      return `router 无落盘权限：只能写 .router/**（自己的账本和留痕）。要改 ${outside.path}（解析为 ${outside.resolved}）或其它文件，派 rt-builder；只读定位派 rt-scout。`
+      return `router 无落盘权限：只能写 .router/**（自己的账本和留痕）。要改 ${outside.path}（解析为 ${outside.resolved}）或其它文件，派 rt-builder（含只读定位与外部检索）。`
     }
     return null
   }
   if (tool === "shell") {
     if (allowed) return null
-    return "router 无 shell：跑命令的活派 rt-builder（只读取证派 rt-scout，验收派 rt-verifier）。"
+    return "router 无 shell：跑命令与只读取证的活派 rt-builder，验收派 rt-verifier。"
   }
   if (tool === "websearch") {
-    return "router 无 websearch：检索、查文档/issue 派 rt-scout。"
+    return "router 无 websearch：检索、查文档/issue 派 rt-builder。"
   }
   if (tool === "subagent") return dispatchVerdict(event, base, locate)
   return null
@@ -10330,7 +10333,7 @@ async function registerRouterGate(ctx) {
       let locate = null
       try {
         const base = gateBase(ctx, event)
-        locate = planLocator(base, String(event?.input?.agent ?? ""), event?.sessionID, dispatchPromptText(event))
+        locate = planLocator(base, canonicalAgentID(String(event?.input?.agent ?? "")), event?.sessionID, dispatchPromptText(event))
         const sessionID = typeof event?.sessionID === "string" ? event.sessionID : ""
         const currentTurn = sessions.get(sessionID)?.turn
         // execute.before has no stable turn field in the host event. The hook's session ID binds
@@ -10433,7 +10436,7 @@ function subagentWrapEvent(input, callCtx) {
     id: String(callCtx?.id ?? ""),
     messageID: String(callCtx?.messageID ?? ""),
     input: {
-      agent: String(input?.agent ?? ""),
+      agent: canonicalAgentID(input?.agent),
       prompt: String(input?.prompt ?? ""),
       description: String(input?.description ?? ""),
     },
@@ -10473,6 +10476,7 @@ function subagentWrapDefinition(original, ctx) {
     options: original.options,
     input: original.input,
     execute: async (input, callCtx) => {
+      input = input && typeof input === 'object' ? { ...input, agent: canonicalAgentID(input.agent) } : input
       const caller = String(callCtx?.agent ?? "")
       // 不是 router 的会话、或整门关掉：不裁决、不登记，与原工具逐字等价（worker 自己派活不受影响）。
       if (caller !== ROUTER_GATE_AGENT || String(process.env.ROUTER_KIT_T_GATE ?? "").trim() === "0") {
@@ -11193,8 +11197,7 @@ async function registerRestartCommand(ctx) {
 const INSPECT_ROLE_ROWS = [
   ["router", "编排"],
   ["rt-advisor", "出方案与只读判断"],
-  ["rt-scout", "只读定位与外部检索"],
-  ["rt-builder", "执行与落地"],
+  ["rt-builder", "执行与落地，含只读定位与外部检索"],
   ["rt-verifier", "独立验收"],
 ]
 const INHERIT_FOLLOW = "跟随主对话"

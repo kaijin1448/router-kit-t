@@ -13,7 +13,8 @@ export const pluginFiles = [
   "gui/plugin.toml",
   "gui/init.js",
 ]
-export const docs = ["router", "rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]
+const retiredDocs = ["agents/rt-scout.md"]
+export const docs = ["router", "rt-advisor", "rt-builder", "rt-verifier"]
   .map((name) => `agents/${name}.md`)
   .concat("commands/fanout.md", "skills/router-kit-t-plan/SKILL.md")
 const manifestName = "router-kit-t/.installed.json"
@@ -77,16 +78,28 @@ export function ownership(root) {
     },
     commit() {
       for (const rel of owned) entries[rel].hash = digest(file(rel))
+      // 退役文件沿用旧归属，不能把用户改动重新认作安装内容。
+      for (const rel of retiredDocs) {
+        if (old[rel]) entries[rel] = old[rel]
+      }
       const tmp = `${manifest}.${process.pid}.tmp`
       fs.writeFileSync(tmp, JSON.stringify(entries, null, 2) + "\n", { flag: "wx" })
       fs.renameSync(tmp, manifest)
     },
     remove(dry) {
       const notes = []
-      for (const rel of owned) {
-        const dest = file(rel)
-        if (!fs.existsSync(dest)) continue
+      for (const rel of [...owned, ...retiredDocs]) {
         const entry = old[rel]
+        const dest = file(rel)
+        if (retiredDocs.includes(rel)) {
+          if (!entry) continue
+          const stat = fs.lstatSync(dest, { throwIfNoEntry: false })
+          if (!stat) continue
+          if (stat.isSymbolicLink()) {
+            notes.push(`保留 ${rel}（符号链接）`)
+            continue
+          }
+        } else if (!fs.existsSync(dest)) continue
         if (!entry || digest(dest) !== entry.hash) {
           notes.push(
             `保留 ${rel}（${entry ? "安装后有改动" : "无归属记录"}）${entry?.restore ? `，旧版备份：${backupPath(entry.restore, rel)}` : ""}`,
