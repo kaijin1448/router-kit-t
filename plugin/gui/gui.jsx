@@ -10,6 +10,38 @@ const ROLES = [
   ["rt-builder", "执行", "修改文件和运行命令"],
   ["rt-verifier", "验收", "独立核对结果"],
 ]
+const roleNames = Object.fromEntries(ROLES.map(([id, label]) => [id, label]))
+function groupWorkers(state) {
+  const runtimeModels = () => state.models.filter((m) => m.source === "runtime")
+  const splitRef = (ref) => {
+    if (typeof ref !== "string") return
+    const slash = ref.indexOf("/")
+    if (slash < 1) return
+    const providerID = ref.slice(0, slash).trim(), modelID = ref.slice(slash + 1).trim()
+    if (providerID && modelID) return { providerID, modelID }
+  }
+  const providerGroups = () => {
+    const groups = new Map()
+    for (const id of ["rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]) {
+      const primary = state.map.roles?.[id]?.primary
+      const ref = splitRef(primary)
+      if (!ref) continue
+      const { modelID, providerID } = ref
+      if (!groups.has(modelID)) groups.set(modelID, { modelID, members: [], candidates: [] })
+      groups.get(modelID).members.push({ id, primary, providerID, variant: state.map.workerVariants?.[id] || "" })
+    }
+    for (const model of runtimeModels()) {
+      const ref = splitRef(model.id)
+      const group = groups.get(ref?.modelID)
+      if (!group || group.members.length < 2) continue
+      const { providerID, modelID } = ref
+      if (group.candidates.some(c => c.providerID === providerID)) continue
+      group.candidates.push({ providerID, name: model.providerName || providerID, value: `${providerID}/${modelID}`, variants: model.variants || [] })
+    }
+    return [...groups.values()].filter(group => group.members.length >= 2)
+  }
+  return providerGroups()
+}
 const customOptions = (values, current, unit = "") => {
   const items = values.map((v) => ({ value: String(v), label: v === 0 ? "不限" : `${v}${unit}` }))
   if (!items.some((i) => i.value === String(current)))
@@ -220,6 +252,46 @@ export default Plugin.define({
         const value = chosen === "auto" ? "" : chosen.startsWith("variant:") ? chosen.slice(8) : undefined
         if (value !== undefined) void saveRoles(`${id}-variant`, { workerVariants: { [id]: value } })
       }
+      const currentGroups = () => groupWorkers({ map: map(), models: runtimeCatalogConfirmed() ? models() : [] })
+      let switchingProvider = false
+      const pickProvider = async (group) => {
+        if (switchingProvider || busy()) return
+        const { modelID, members, candidates } = group
+        const alert = description => ctx.dialogs.alert({ title: "统一供应商", description })
+        if (!candidates.length) return alert("暂无可用供应商，请刷新模型")
+        const snapshot = JSON.stringify(group)
+        const stale = () => JSON.stringify(currentGroups().find(g => g.modelID === modelID)) !== snapshot
+        const refresh = () => alert("模型或供应商已变化，请刷新后重试")
+        const changes = target => members.filter(m => m.providerID !== target.providerID)
+        switchingProvider = true
+        try {
+          const chosen = await ctx.dialogs.select({
+            title: `${modelID} · 统一 ${members.length} 个 worker 的供应商`,
+            current: candidates.find(c => !changes(c).length)?.value || "",
+            options: candidates.map(c => ({ value: c.value, title: `${c.name}（${c.providerID}）· 更改 ${changes(c).length} 个 worker` })),
+          })
+          const target = candidates.find(c => c.value === chosen)
+          if (!target || !alive) return
+          if (stale()) return refresh()
+          const changed = changes(target)
+          if (!changed.length) return
+          const missing = changed.filter(m => m.variant && !target.variants.includes(m.variant))
+          if (missing.length) {
+            const names = missing.map(m => `${roleNames[m.id]} ${m.variant}`).join("、")
+            const confirmed = await ctx.dialogs.confirm({
+              title: "确认切换供应商",
+              description: `以下固定档位在目标清单中未列出：${names}。保留设置，运行时可能不生效。继续切换？`,
+              confirm: "继续切换",
+            })
+            if (!confirmed || !alive) return
+            if (stale()) return refresh()
+          }
+          const roles = Object.fromEntries(changed.map(({ id }) => [id, { primary: chosen }]))
+          await saveRoles(`provider-${modelID}`, { roles })
+        } finally {
+          switchingProvider = false
+        }
+      }
       const test = async () => {
         if (busy()) return
         setBusy("test")
@@ -425,6 +497,31 @@ export default Plugin.define({
                     </div>
                   </ui.SettingsRow>
                 )}
+              </For>
+              <For each={currentGroups()}>
+                {(group) => {
+                  const { modelID, members, candidates } = group
+                  const counts = new Map()
+                  for (const { providerID } of members) counts.set(providerID, (counts.get(providerID) || 0) + 1)
+                  const name = id => candidates.find(c => c.providerID === id)?.name || id
+                  const description = counts.size === 1
+                    ? `${members.map(m => roleNames[m.id]).join("、")} · 当前供应商 ${name(members[0].providerID)}`
+                    : `供应商混用：${[...counts].map(([id, n]) => `${name(id)} × ${n}`).join("、")}`
+                  const only = candidates.length === 1 && members.every(m => m.providerID === candidates[0].providerID)
+                  return (
+                    <ui.SettingsRow
+                      id={`rtk-provider-${encodeURIComponent(modelID)}`}
+                      title={`统一供应商 · ${modelID}`}
+                      description={<>{description} {status(`provider-${modelID}`)}</>}
+                    >
+                      <Show when={!only} fallback="仅此一家">
+                        <ui.Button {...busyProps()} variant="ghost" onClick={() => void pickProvider(group)}>
+                          切换供应商
+                        </ui.Button>
+                      </Show>
+                    </ui.SettingsRow>
+                  )
+                }}
               </For>
               <ui.SettingsRow
                 id="rtk-parallel"

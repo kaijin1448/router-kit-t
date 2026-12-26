@@ -16,7 +16,7 @@
  */
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { after, test } from "node:test"
@@ -269,3 +269,97 @@ test("只有 opencode.json：登记进已有那份 json，不另造 jsonc", () =
   assert.deepEqual(config.plugins, ["./router-kit-t"], "条目没进 json 那份")
   assert.deepEqual(backupsIn(configDir).length, 1, "改前应留一份备份")
 })
+
+function linkSandbox(t) {
+  const home = makeConfigDir("link-home")
+  const config = join(home, "config")
+  const shared = join(home, ".agents", "skills")
+  const skill = join(shared, "router-kit-t-plan", "SKILL.md")
+  mkdirSync(shared, { recursive: true })
+  function link(target, dest, type = process.platform === "win32" ? "junction" : "dir") {
+    mkdirSync(dirname(dest), { recursive: true })
+    try {
+      symlinkSync(target, dest, type)
+      return true
+    } catch (error) {
+      if (!["EPERM", "EACCES", "UNKNOWN"].includes(error.code)) throw error
+      t.skip(error.code)
+      return false
+    }
+  }
+  function run(name, status = 0, ...args) {
+    const res = spawnSync(process.execPath, [join(PKG_ROOT, "bin", `${name}.mjs`), ...args], {
+      env: { ...process.env, HOME: home, USERPROFILE: home, OPENCODE_CONFIG_DIR: config },
+      encoding: "utf8", timeout: 60_000,
+    })
+    assert.equal(res.status, status, res.stderr || res.stdout)
+    if (status === 1) assert.match(res.stderr + res.stdout, /遇到链接，未操作/)
+  }
+  return { home, config, shared, skill, link, run }
+}
+
+// 不跟随链接，分别比对链接本身和沙箱里的实际目标。
+function snapshot(dir) {
+  return readdirSync(dir).sort().map((name) => {
+    const path = join(dir, name)
+    const stat = lstatSync(path)
+    if (stat.isSymbolicLink()) return [name, "link", readlinkSync(path)]
+    return [name, stat.isDirectory() ? snapshot(path) : readFileSync(path)]
+  })
+}
+
+test("共享 skills：预演、重复安装、体检和卸载恢复", (t) => {
+  const { home, config, shared, skill, link, run } = linkSandbox(t)
+  const skills = join(config, "skills")
+  if (!link(shared, skills)) return
+  mkdirSync(dirname(skill))
+  writeFileSync(skill, "用户原有技能")
+  const before = snapshot(home)
+  run("install", 0, "--dry-run")
+  assert.deepEqual(snapshot(home), before)
+  run("install")
+  assert.deepEqual(readFileSync(skill), readFileSync(join(PKG_ROOT, "skills/router-kit-t-plan/SKILL.md")))
+  const backups = () => readdirSync(config).filter((name) => name.startsWith("router-kit-t-files-backup-"))
+  const first = backups()
+  assert.equal(first.length, 1)
+  run("install")
+  assert.deepEqual(backups(), first)
+  run("verify")
+  run("uninstall")
+  assert.equal(readFileSync(skill, "utf8"), "用户原有技能")
+  assert.ok(lstatSync(skills).isSymbolicLink())
+})
+
+for (const edited of [false, true]) {
+  test(`共享 skills：卸载${edited ? "保留用户修改" : "删除新装技能"}`, (t) => {
+    const { config, shared, skill, link, run } = linkSandbox(t)
+    if (!link(shared, join(config, "skills"))) return
+    run("install")
+    assert.ok(existsSync(skill))
+    if (edited) writeFileSync(skill, "用户修改")
+    run("uninstall")
+    if (edited) assert.equal(readFileSync(skill, "utf8"), "用户修改")
+    else assert.equal(existsSync(skill), false)
+  })
+}
+
+for (const rel of ["skills", "skills/router-kit-t-plan", "skills/router-kit-t-plan/SKILL.md", "agents", ""]) {
+  test(`安装和卸载拒绝链接：${rel || "配置根"}`, (t) => {
+    const { home, config, link, run } = linkSandbox(t)
+    const target = join(home, "other")
+    if (rel.endsWith(".md")) {
+      writeFileSync(target, "用户原有技能")
+      if (!link(target, join(config, rel), "file")) return
+    } else {
+      mkdirSync(target)
+      writeFileSync(join(target, "keep"), "保留")
+      if (!link(target, join(config, rel))) return
+    }
+    writeFileSync(join(config, "opencode.jsonc"), '{}')
+    const before = snapshot(home)
+    for (const name of ["install", "uninstall"]) {
+      run(name, 1)
+      assert.deepEqual(snapshot(home), before)
+    }
+  })
+}

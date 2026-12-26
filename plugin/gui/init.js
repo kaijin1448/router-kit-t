@@ -76,6 +76,68 @@ module.exports = plugin.defineWindow((ctx) => {
     return chosen == null ? undefined : chosen === "__none__" ? "" : chosen
   }
   const roleNames = { router: "主对话", "rt-advisor": "顾问", "rt-scout": "侦察", "rt-builder": "执行", "rt-verifier": "验收" }
+  const splitRef = (ref) => {
+    if (typeof ref !== "string") return
+    const slash = ref.indexOf("/")
+    if (slash < 1) return
+    const providerID = ref.slice(0, slash).trim(), modelID = ref.slice(slash + 1).trim()
+    if (providerID && modelID) return { providerID, modelID }
+  }
+  const providerGroups = () => {
+    const groups = new Map()
+    for (const id of ["rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]) {
+      const primary = state.map.roles?.[id]?.primary
+      const ref = splitRef(primary)
+      if (!ref) continue
+      const { modelID, providerID } = ref
+      if (!groups.has(modelID)) groups.set(modelID, { modelID, members: [], candidates: [] })
+      groups.get(modelID).members.push({ id, primary, providerID, variant: state.map.workerVariants?.[id] || "" })
+    }
+    for (const model of runtimeModels()) {
+      const ref = splitRef(model.id)
+      const group = groups.get(ref?.modelID)
+      if (!group || group.members.length < 2) continue
+      const { providerID, modelID } = ref
+      if (group.candidates.some(c => c.providerID === providerID)) continue
+      group.candidates.push({ providerID, name: model.providerName || providerID, value: `${providerID}/${modelID}`, variants: model.variants || [] })
+    }
+    return [...groups.values()].filter(group => group.members.length >= 2)
+  }
+  let switchingProvider = false
+  const pickProvider = async (group) => {
+    if (switchingProvider) return
+    const { modelID, members, candidates } = group
+    if (!candidates.length) return toast.Error("统一供应商", "暂无可用供应商，请刷新模型")
+    const snapshot = JSON.stringify(group)
+    const stale = () => {
+      const latest = providerGroups().find(g => g.modelID === modelID)
+      if (JSON.stringify(latest) === snapshot) return false
+      toast.Error("统一供应商", "模型或供应商已变化，请刷新后重试")
+      return true
+    }
+    const changes = target => members.filter(m => m.providerID !== target.providerID)
+    switchingProvider = true
+    try {
+      const chosen = await dialog.SelectAsync({
+        title: `${modelID} · 统一 ${members.length} 个 worker 的供应商`,
+        value: candidates.find(c => !changes(c).length)?.value || "",
+        options: candidates.map(c => ({ value: c.value, label: `${c.name}（${c.providerID}）· 更改 ${changes(c).length} 个 worker` })),
+      })
+      const target = candidates.find(c => c.value === chosen)
+      if (!target || stale()) return
+      const changedMembers = changes(target)
+      if (!changedMembers.length) return
+      const missing = changedMembers.filter(m => m.variant && !target.variants.includes(m.variant))
+      if (missing.length) {
+        const names = missing.map(m => `${roleNames[m.id]} ${m.variant}`).join("、")
+        const confirmed = await dialog.ConfirmAsync({ title: "确认切换供应商", body: `以下固定档位在目标清单中未列出：${names}。保留设置，运行时可能不生效。继续切换？` })
+        if (!confirmed || stale()) return
+      }
+      const roles = {}
+      for (const { id } of changedMembers) roles[id] = { primary: chosen }
+      await saveMap({ roles })
+    } catch (e) { fail(e) } finally { switchingProvider = false }
+  }
   const taskState = (t) => {
     if (t.completeState === "empty-reply" || t.state === "空回复") return "空回复"
     if (t.completeState === "failed" || t.completeState === "failed(invalid-receipt)") return "失败"
@@ -213,6 +275,18 @@ module.exports = plugin.defineWindow((ctx) => {
             await pickVariant(id)
           }))
           roles.push(row(`role-${id}`, `${roleNames[id] || id} · ${id}`, `主模型：${primary || "跟随主对话"}\n运行时：${state.map.bindings?.[id] || "待确认绑定"}`, ui.row({ gap: 6 }, controls)))
+        }
+        for (const group of providerGroups()) {
+          const { modelID, members, candidates } = group
+          const counts = new Map()
+          for (const { providerID } of members) counts.set(providerID, (counts.get(providerID) || 0) + 1)
+          const name = id => candidates.find(c => c.providerID === id)?.name || id
+          const description = counts.size === 1
+            ? `${members.map(m => roleNames[m.id]).join("、")} · 当前供应商 ${name(members[0].providerID)}`
+            : `供应商混用：${[...counts].map(([id, n]) => `${name(id)} × ${n}`).join("、")}`
+          const only = candidates.length === 1 && members.every(m => m.providerID === candidates[0].providerID)
+          roles.push(row(`provider-${encodeURIComponent(modelID)}`, `统一供应商 · ${modelID}`, description,
+            only ? text("仅此一家") : small("切换供应商", () => pickProvider(group))))
         }
         roles.push(row("parallel", "并行 worker 数", "同时运行的 worker 上限。", select("maxParallel", [["default", "默认"], [0, "不限"], ...[1, 2, 4, 6, 8].map((n) => [n, String(n)])], (v) => v === "default" ? null : Number(v))))
         roles.push(row("budget", "单任务时间预算", "单片声明上限；到期回收不代表任务已经停止。", select("upstreamMinutes", [0, 5, 10, 20, 40, 60, 120, 240].map((n) => [n, n ? `${n} 分钟` : "不限"]), Number)))

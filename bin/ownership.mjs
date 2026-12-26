@@ -1,4 +1,5 @@
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import { createHash } from "node:crypto"
 
@@ -21,13 +22,28 @@ const digest = (file) => createHash("sha256").update(fs.readFileSync(file)).dige
 
 // 只处理包清单中的固定路径；来自旧清单的任意路径都不可作为删除/还原目标。
 export function ownership(root) {
+  const resolvedRoot = path.resolve(root)
+  if (fs.lstatSync(resolvedRoot, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw Error(`遇到链接，未操作：${resolvedRoot}`)
+  }
   const manifest = path.join(root, manifestName)
   const file = (rel) => path.join(root, rel)
   for (const rel of [...owned, manifestName, "router-kit-t/data"]) {
     const parts = rel.split("/")
     for (let i = 1; i <= parts.length; i++) {
       const p = file(parts.slice(0, i).join("/"))
-      if (fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) throw Error(`遇到链接，未操作：${p}`)
+      if (!fs.lstatSync(p, { throwIfNoEntry: false })?.isSymbolicLink()) continue
+      if (rel === "skills/router-kit-t-plan/SKILL.md" && i === 1) {
+        try {
+          if (
+            fs.statSync(p, { throwIfNoEntry: false })?.isDirectory() &&
+            fs.realpathSync.native(p) === path.join(fs.realpathSync.native(os.homedir()), ".agents", "skills")
+          ) continue
+        } catch {
+          // 无法确认共享目录时，按普通链接拒绝。
+        }
+      }
+      throw Error(`遇到链接，未操作：${p}`)
     }
   }
   const old = fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, "utf8")) : {}

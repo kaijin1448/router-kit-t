@@ -189,12 +189,12 @@ test("P2-window Solid 使用与已行为验证的入口相同的任务投影", (
 
 test("Psychoscript 清单、导出、注册和 RPC", async () => {
   const manifest = read("plugin/gui/plugin.toml")
-  for (const line of ['id = "router-kit-t"', 'name = "Router"', 'version = "3.6.8"', 'contract = "1.21"', 'capabilities = ["server-write"]']) assert.ok(manifest.includes(line))
+  for (const line of ['id = "router-kit-t"', 'name = "Router"', 'version = "3.6.9"', 'contract = "1.21"', 'capabilities = ["server-write"]']) assert.ok(manifest.includes(line))
   assert.equal(JSON.parse(read("package.json")).exports["./gui-experimental"], "./plugin/gui/plugin.toml")
   assert.equal(JSON.parse(read("plugin/package.json")).exports["./gui-experimental"], "./gui/plugin.toml")
   const registrations = {}, calls = []
   const nodes = new Proxy({}, { get: (_, type) => (...args) => ({ type, args }) })
-  const answers = { getSettings: { settings: { gateMode: "enforce", model: "example/judge" } }, getModelMap: { roles: { worker: { primary: "example/worker" } } }, getDiagnostics: { version: "3.6.8", logs: [] }, listModels: { models: [{ source: "runtime" }, { source: "config" }], warnings: ["模型警告"] }, getDefaultAgent: {}, getSessionStatus: { decision: { tier: "T2" }, tasks: [], notices: [], issues: [], ledger: "示例账本" } }
+  const answers = { getSettings: { settings: { gateMode: "enforce", model: "example/judge" } }, getModelMap: { roles: { worker: { primary: "example/worker" } } }, getDiagnostics: { version: "3.6.9", logs: [] }, listModels: { models: [{ source: "runtime" }, { source: "config" }], warnings: ["模型警告"] }, getDefaultAgent: {}, getSessionStatus: { decision: { tier: "T2" }, tasks: [], notices: [], issues: [], ledger: "示例账本" } }
   answers.getSessionStatus = { decision: { tier: "T2", source: "judge", ms: 1200, why: "隐藏原因" }, tasks: [...Array.from({ length: 30 }, (_, i) => ({ label: `历史${i}`, state: "账本已完成", progress: "/secret/历史路径" })), ...Array.from({ length: 6 }, (_, i) => ({ label: `活跃${i}`, state: "执行中", childID: `c${i}`, progress: "/secret/进度路径" }))], notices: [{ text: "隐藏通知" }], issues: [{ title: "提醒一", detail: "隐藏详情" }, { title: "提醒二" }, { title: "提醒三" }], ledger: "示例账本" }
   answers.getDiagnostics.lastDecision = { source: "judge", tier: "T2", why: "隐藏原因" }
   const unavailable = "主模型不可用：角色 rt-builder，模型 \"example/worker\"，原因：HTTP 404。请到 Router 设置页修改主模型，或改成「跟随会话」。"
@@ -241,7 +241,7 @@ test("Psychoscript 清单、导出、注册和 RPC", async () => {
   await parallel.args[0].onChange({ value: "0" })
   assert.equal(calls.find(([name]) => name === "updateSettings")[1].patch.maxParallel, 0)
   const rendered = JSON.stringify(page)
-  for (const value of ["3.6.8", "enforce", "example/judge", "example/worker"]) assert.ok(rendered.includes(value), value)
+  for (const value of ["3.6.9", "enforce", "example/judge", "example/worker"]) assert.ok(rendered.includes(value), value)
   const sessionRendered = JSON.stringify(registrations.dialog.render(view, { data: { sessionId: "s", directory: "/project" } }))
   assert.equal(walk(registrations.dialog.render(view, { data: { sessionId: "s", directory: "/project" } })).filter(n => n.type === "text" && n.args[0] === unavailable).length, 1)
   assert.ok(!JSON.stringify(registrations.dialog.render(view, { data: { sessionId: "other", directory: "/project" } })).includes("主模型不可用"))
@@ -255,10 +255,9 @@ test("Psychoscript 清单、导出、注册和 RPC", async () => {
   assert.deepEqual(calls.find(([name]) => name === "getSessionStatus")[1].sessionID, "s")
 })
 
-test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入", async () => {
-  const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8")
-  assert.ok(!read("plugin/gui/init.js").includes("PromptAsync"), "设置页不应再有 PromptAsync 手写输入")
+async function renderSettings({ map, models, select, confirm, update } = {}) {
   const registrations = {}, calls = [], prompts = [], selects = []
+  const confirms = [], errors = []
   const nodes = new Proxy({}, { get: (_, type) => (...args) => ({ type, args }) })
   const answers = {
     getSettings: { settings: { gateMode: "enforce", model: "", timeoutMs: 8000, maxParallel: 4, upstreamMinutes: 20, maxTokens: 256 } },
@@ -271,23 +270,34 @@ test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入"
       { id: "p/m1", name: "M1", providerID: "p", providerName: "P", source: "runtime", variants: ["low", "high"] },
       { id: "p/m2", name: "M2", providerID: "p", providerName: "P", source: "runtime", variants: ["low"] },
     ], warnings: [] },
-    getDiagnostics: { version: "3.6.8", logs: [] },
+    getDiagnostics: { version: "3.6.9", logs: [] },
     getDefaultAgent: { value: "router", configPath: "", available: ["router"] },
   }
   answers.updateSettings = { settings: { ...answers.getSettings.settings, model: "p/m1" } }
+  if (map) answers.getModelMap = map
+  if (models) answers.listModels.models = models
   answers.updateModelMap = answers.getModelMap
-  const server = { RpcAsync: async (_, method, input) => { calls.push([method, input]); return { ok: true, json: { output: answers[method] || {} } } }, OnEvent: () => ({ Connect() {} }) }
+  const server = {
+    RpcAsync: async (_, method, input) => {
+      calls.push([method, input])
+      if (method === "updateModelMap" && update) return update(input)
+      return { ok: true, json: { output: answers[method] || {} } }
+    },
+    OnEvent: () => ({ Connect() {} }),
+  }
   const dialog = {
+    ConfirmAsync: async (opts) => { confirms.push(opts); return confirm?.(opts) },
     PromptAsync: async (...args) => { prompts.push(args); return null },
     SelectAsync: async (opts) => {
       selects.push(opts)
+      if (select) return select(opts)
       if (String(opts.title).endsWith("推理档位")) return "variant:low"
       if (String(opts.title).startsWith("侦察")) return "__none__"
       return opts.value && opts.value !== "__none__" ? opts.value : opts.options.find((o) => o.value !== "__none__")?.value ?? null
     },
     Open() {}, Close() {},
   }
-  const services = { Server: server, Dialog: dialog, Toast: { Error() {} }, Layout: { OpenSettings() {} } }
+  const services = { Server: server, Dialog: dialog, Toast: { Error: (...args) => errors.push(args) }, Layout: { OpenSettings() {} } }
   const ctx = { GetService: (name) => services[name], CreateSignal: () => ({ Fire() {}, Version: () => 1 }), AddSettingsPage: (x) => registrations.page = x, AddSlot() {}, AddDialog() {} }
   const deferred = []
   const sandbox = { module: { exports: {} }, require: (name) => name === "@opencode/plugin" ? { defineWindow: (fn) => fn } : nodes, setTimeout, task: { defer: (fn) => deferred.push(fn) } }
@@ -296,13 +306,25 @@ test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入"
   while (deferred.length) deferred.shift()()
   await new Promise((resolve) => setImmediate(resolve))
   const view = { Memo: (_, __, fn) => fn(), Handler: (fn) => fn }
-  const walk = (node) => !node || typeof node !== "object" ? [] : Array.isArray(node) ? node.flatMap(walk) : [node, ...walk(node.args || [])]
   const rows = () => walk(registrations.page.render(view)).filter((n) => n.type === "settingsRow")
+  const buttons = (id) => walk(rows().find((n) => n.args[0].id === id)).filter((n) => n.type === "button")
+  const press = async (id, index = 0) => {
+    const button = buttons(id)[index]
+    assert.ok(button, `缺少按钮 ${id} #${index}`)
+    await button.args[0].onPress()
+    await new Promise((resolve) => setImmediate(resolve))
+  }
+  const groups = () => rows().map(n => n.args[0]).filter(r => r.id.startsWith("rtk-provider-"))
+  const writes = () => calls.filter(([method]) => method === "updateModelMap").map(([, patch]) => structuredClone(patch))
+  return { rows, buttons, press, answers, calls, prompts, selects, confirms, errors, groups, writes }
+}
+
+test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入", async () => {
+  assert.ok(!read("plugin/gui/init.js").includes("PromptAsync"), "设置页不应再有 PromptAsync 手写输入")
+  const { rows, buttons, press, answers, calls, prompts, selects } = await renderSettings()
   assert.equal(rows().some((n) => n.args[0].id === "rtk-aggressive"), false)
   assert.ok(rows().some((n) => n.args[0].id === "rtk-tokens"))
   assert.ok(rows().some((n) => n.args[0].id === "rtk-overrides"))
-  const buttons = (id) => walk(rows().find((n) => n.args[0].id === id)).filter((n) => n.type === "button")
-  const press = async (id, index = 0) => { await buttons(id)[index].args[0].onPress(); await new Promise((resolve) => setImmediate(resolve)) }
 
   await press("rtk-judge-model")
   assert.equal(selects.at(-1).title, "判官模型")
@@ -330,13 +352,150 @@ test("Psychoscript 设置页模型与档位都走下拉，不使用手写输入"
   assert.equal(prompts.length, 0, "模型与档位选择不得走 PromptAsync 手写")
 })
 
+const workers = ["rt-advisor", "rt-scout", "rt-builder", "rt-verifier"]
+const workerMap = (...refs) => ({ roles: Object.fromEntries(refs.map((primary, i) => [workers[i], { primary }])) })
+const runtime = (...refs) => refs.map(id => {
+  const providerID = id.split("/")[0]
+  return { id, providerID, providerName: providerID.toUpperCase(), source: "runtime", variants: ["low"] }
+})
+const groupID = "rtk-provider-m"
+
+test("统一供应商：仅内置 worker 成组，入口紧邻并行数，取消、同值和非法返回均不写", async () => {
+  const map = workerMap(...workers.map(() => "a/m"))
+  map.roles.router = map.roles.extra = { primary: "a/m" }
+  const choices = [null, undefined, "a/m", "other/m", { value: "b/m" }]
+  const page = await renderSettings({ map, models: runtime("a/m", "b/m"), select: () => choices.shift() })
+  assert.equal(page.groups().length, 1)
+  const [group] = page.groups()
+  assert.equal(group.id, groupID)
+  assert.equal(group.title, "统一供应商 · m")
+  assert.equal(group.description, "顾问、侦察、执行、验收 · 当前供应商 A")
+  const ids = page.rows().map(n => n.args[0].id)
+  assert.equal(ids[ids.indexOf("rtk-parallel") - 1], groupID)
+  assert.equal(page.buttons(groupID)[0].args[0].text, "切换供应商")
+  for (const id of workers) assert.equal(page.buttons(`rtk-role-${id}`).length, 2)
+  assert.equal(page.buttons("rtk-role-router").length, 1)
+  for (let i = 0; i < 5; i++) await page.press(groupID)
+  assert.equal(page.selects.length, 5)
+  assert.equal(page.selects[0].value, "a/m")
+  assert.deepEqual(page.writes(), [])
+  assert.deepEqual(page.errors, [])
+})
+
+test("统一供应商：混用无预选，候选去重，整组一次提交，按返回 map 重绘", async () => {
+  const map = workerMap("a/m", "b/m", "a/m", "b/m")
+  const patch = workerMap(...workers.map(() => "c/m"))
+  const page = await renderSettings({ map, models: runtime("a/m", "b/m", "c/m", "c/m"), select: () => "c/m" })
+  page.answers.updateModelMap = patch
+  assert.equal(page.groups()[0]?.description, "供应商混用：A × 2、B × 2")
+  await page.press(groupID)
+  const [dialog] = page.selects
+  assert.ok(!dialog.value)
+  assert.equal(dialog.title, "m · 统一 4 个 worker 的供应商")
+  assert.deepEqual(structuredClone(dialog.options), ["a", "b", "c"].map(p => ({
+    value: `${p}/m`, label: `${p.toUpperCase()}（${p}）· 更改 ${p === "c" ? 4 : 2} 个 worker`,
+  })))
+  assert.deepEqual(page.writes(), [patch])
+  assert.match(page.groups()[0].description, /当前供应商 C$/)
+})
+
+test("统一供应商：嵌套模型完整匹配，两个组按首次出现排序且独立保存", async () => {
+  const map = workerMap("p1/org/m", "a/M", " p2 / org/m ", "b/M")
+  const models = runtime("p1/org/m", "p2/org/m", "a/M", "b/M", "z/m", "q/org/M")
+  const page = await renderSettings({ map, models, select: opts => opts.options[0].value })
+  const ids = ["rtk-provider-org%2Fm", "rtk-provider-M"]
+  assert.deepEqual(page.groups().map(g => g.id), ids)
+  for (const id of ids) await page.press(id)
+  assert.deepEqual(page.selects.map(s => Array.from(s.options, o => o.value)), [["p1/org/m", "p2/org/m"], ["a/M", "b/M"]])
+  assert.deepEqual(page.writes(), [{ roles: { "rt-builder": { primary: "p1/org/m" } } }, { roles: { "rt-verifier": { primary: "a/M" } } }])
+})
+
+test("统一供应商：大小写不同、单人、继承、空值和非法引用不成组", async () => {
+  for (const invalid of ["InHerit", "", "bad", "/m", "a/", "a/ ", " /m"]) {
+    const map = workerMap("p1/M", "p2/m", invalid, invalid)
+    map.roles.router = map.roles.extra = { primary: "p1/M" }
+    assert.deepEqual((await renderSettings({ map })).groups(), [])
+  }
+})
+
+test("统一供应商：排除仅配置项，无候选只提示，唯一候选仅在有差异时可切", async () => {
+  const map = workerMap("a/m", "a/m")
+  const config = { ...runtime("b/m")[0], source: "config" }
+  const empty = await renderSettings({ map, models: [config] })
+  await empty.press(groupID)
+  assert.match(empty.errors.flat().join(""), /暂无可用供应商，请刷新模型/)
+  assert.equal(empty.selects.length, 0)
+  assert.deepEqual(empty.writes(), [])
+  const only = await renderSettings({ map, models: [...runtime("a/m"), config] })
+  assert.equal(only.buttons(groupID).length, 0)
+  assert.match(JSON.stringify(only.rows().find(n => n.args[0].id === groupID)), /仅此一家/)
+  const mixed = await renderSettings({ map: workerMap("a/m", "b/m"), models: [...runtime("a/m"), config], select: () => "a/m" })
+  await mixed.press(groupID)
+  assert.equal(mixed.selects[0].options.length, 1)
+  assert.deepEqual(mixed.writes(), [{ roles: { "rt-scout": { primary: "a/m" } } }])
+})
+
+test("统一供应商：只确认变更成员缺失档位，拒绝不写，同意保留档位", async () => {
+  const map = workerMap("a/m", "b/m", "b/m")
+  map.workerVariants = { "rt-advisor": "max", "rt-scout": "high", "rt-builder": "low" }
+  let accept = false
+  const page = await renderSettings({ map, models: runtime("a/m"), select: () => "a/m", confirm: () => accept })
+  await page.press(groupID)
+  assert.match(page.confirms[0].body, /以下固定档位在目标清单中未列出：侦察.*high。保留设置，运行时可能不生效。继续切换？/)
+  assert.doesNotMatch(page.confirms[0].body, /顾问|执行/)
+  assert.deepEqual(page.writes(), [])
+  accept = true
+  await page.press(groupID)
+  assert.equal(page.confirms.length, 2)
+  assert.deepEqual(page.writes(), [{ roles: { "rt-scout": { primary: "a/m" }, "rt-builder": { primary: "a/m" } } }])
+})
+
+test("统一供应商：选择时原引用变化或确认时清单变化，均提示刷新并中止", async () => {
+  for (const changeRef of [true, false]) {
+    const map = workerMap("a/m", "a/m")
+    map.workerVariants = { "rt-scout": "high" }
+    const models = runtime("b/m")
+    const page = await renderSettings({ map, models,
+      select: () => { if (changeRef) map.roles["rt-advisor"].primary = "z/m"; return "b/m" },
+      confirm: () => { models.push(...runtime("c/m")); return true },
+    })
+    await page.press(groupID)
+    assert.equal(page.confirms.length, changeRef ? 0 : 1)
+    assert.match(page.errors.flat().join(""), /刷新/)
+    assert.deepEqual(page.writes(), [])
+  }
+})
+
+test("统一供应商：保存中拒绝重复提交，失败提示，成功失败均可再操作", async () => {
+  let finish, started
+  const pending = new Promise(resolve => { started = resolve })
+  const map = workerMap("a/m", "a/m")
+  const page = await renderSettings({ map, models: runtime("b/m"), select: () => "b/m",
+    update: () => new Promise(resolve => { finish = resolve; started() }),
+  })
+  const first = page.press(groupID)
+  await Promise.race([pending, first])
+  await page.press(groupID)
+  assert.equal(page.writes().length, 1)
+  finish({ ok: false, error: "保存失败" })
+  await first
+  assert.deepEqual(page.errors, [["Router 操作失败", "保存失败"]])
+  for (const count of [2, 3]) {
+    const next = page.press(groupID)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(page.writes().length, count)
+    finish({ ok: true, json: { output: map } })
+    await next
+  }
+})
+
 async function rpcRetryHarness(handler) {
   const registrations = {}, timers = [], toasts = [], calls = []
   const nodes = new Proxy({}, { get: (_, type) => (...args) => ({ type, args }) })
   const answers = {
     getSettings: { settings: { gateMode: "enforce", model: "example/judge" } },
     getModelMap: { roles: {}, bindingRefs: {}, workerVariants: {}, bindings: {} },
-    getDiagnostics: { version: "3.6.8", logs: [] },
+    getDiagnostics: { version: "3.6.9", logs: [] },
     listModels: { models: [], warnings: [] },
     getDefaultAgent: { value: "router", configPath: "", available: [] },
   }
@@ -386,7 +545,7 @@ test("hotfix RPC 启动期不可用：先失败后成功会重试并正常加载
   const rendered = JSON.stringify(h.page())
   assert.ok(rendered.includes("settingsList"), "应渲染设置分区")
   assert.ok(rendered.includes("运行概况"), "应渲染设置内容")
-  assert.ok(rendered.includes("3.6.8"), "应显示诊断版本")
+  assert.ok(rendered.includes("3.6.9"), "应显示诊断版本")
   assert.ok(!rendered.includes("RPC is unavailable"), "不应残留错误文案")
   assert.ok(!rendered.includes("错误："), "不应显示错误节点")
 })
@@ -420,4 +579,35 @@ test("hotfix RPC 重试只针对启动期不可用：抛出的同文本 error �
   assert.equal(other.calls.length, 5)
   assert.equal(other.toasts.length, 1)
   assert.equal(other.toasts[0][1], "boom: permission denied")
+})
+
+test("统一供应商：Solid 与 Psychoscript 的引用解析、分组和候选一致", () => {
+  const init = read("plugin/gui/init.js"), solid = read("plugin/gui/gui.jsx")
+  const slice = (src, pattern) => {
+    const match = src.replaceAll("\r\n", "\n").match(pattern)
+    assert.ok(match, `未找到 ${pattern}`)
+    return match[0]
+  }
+  const block = src => [
+    slice(src, /const runtimeModels = [^\n]+/),
+    slice(src, /const splitRef = [\s\S]*?\n  }/),
+    slice(src, /const providerGroups = [\s\S]*?\n  }/),
+  ].join("\n")
+  assert.equal(block(solid), block(init))
+  const project = src => vm.runInNewContext(`state => { ${block(src)}\nreturn providerGroups() }`)
+  const reference = project(init), actual = project(solid)
+  for (const refs of [
+    workers.map(() => "a/m"), ["a/m", "b/m", "a/m", "b/m"], ["a/n/x", "b/m", "b/n/x", "a/m"],
+    ["a/M", "b/m"], ["a/m", "INHERIT", "/m", "a/"], [" a / n/x ", "a/n/x"],
+  ]) {
+    const state = { map: workerMap(...refs), models: [...runtime("a/m", "b/m", "a/m", "a/n/x"), { id: "c/m", source: "config" }] }
+    assert.deepEqual(structuredClone(actual(state)), structuredClone(reference(state)))
+  }
+})
+
+test("统一供应商：Solid 设置行和构建产物包含入口", () => {
+  const solid = read("plugin/gui/gui.jsx"), bundle = read("plugin/gui-experimental.cjs")
+  for (const text of ["rtk-provider-", "统一供应商", "切换供应商", "仅此一家", "暂无可用供应商，请刷新模型", "供应商混用", "以下固定档位在目标清单中未列出"])
+    assert.ok(solid.includes(text), text)
+  for (const text of ["统一供应商", "rtk-provider-"]) assert.ok(bundle.includes(text), text)
 })
